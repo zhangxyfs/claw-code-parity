@@ -1,0 +1,538 @@
+use parking_lot::Mutex;
+use runtime::{ContentBlock, ConversationMessage, PermissionMode, Session};
+use serde::{Deserialize, Serialize};
+
+use crate::server::SessionStore;
+use crate::session::WebSession;
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct ProviderConfig {
+    pub name: String,
+    pub api_key: String,
+    pub base_url: String,
+    pub api_format: String,
+    pub model: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum WsRequest {
+    ChatMessage {
+        content: String,
+        provider: Option<ProviderConfig>,
+    },
+    NewSession,
+    GetStatus,
+    SetModel {
+        model: String,
+    },
+    SetPermissionMode {
+        mode: String,
+    },
+    ClearSession,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum WsResponse {
+    SessionCreated {
+        session_id: String,
+    },
+    Message {
+        role: String,
+        content: String,
+    },
+    StreamDelta {
+        content: String,
+    },
+    StreamDone {
+        content: String,
+        usage: Option<serde_json::Value>,
+    },
+    StreamError {
+        error: String,
+    },
+    Status {
+        session_id: String,
+        model: String,
+        permission_mode: String,
+        message_count: usize,
+    },
+    Error {
+        error: String,
+    },
+    Info {
+        message: String,
+    },
+}
+
+impl WsResponse {
+    pub fn error(message: &str) -> Self {
+        Self::Error {
+            error: message.to_string(),
+        }
+    }
+}
+
+pub fn handle_ws_message(sessions: &SessionStore, session_id: &str, request: WsRequest) {
+    match request {
+        WsRequest::ChatMessage { content, provider } => {
+            handle_chat_message(sessions, session_id, &content, provider);
+        }
+        WsRequest::NewSession => {
+            handle_new_session(sessions, session_id);
+        }
+        WsRequest::GetStatus => {
+            handle_get_status(sessions, session_id);
+        }
+        WsRequest::SetModel { model } => {
+            handle_set_model(sessions, session_id, &model);
+        }
+        WsRequest::SetPermissionMode { mode } => {
+            handle_set_permission_mode(sessions, session_id, &mode);
+        }
+        WsRequest::ClearSession => {
+            handle_clear_session(sessions, session_id);
+        }
+    }
+}
+
+fn handle_chat_message(
+    sessions: &SessionStore,
+    session_id: &str,
+    content: &str,
+    provider: Option<ProviderConfig>,
+) {
+    let cloned_content = content.to_string();
+    let sessions = sessions.clone();
+    let session_id = session_id.to_string();
+
+    tracing::info!("[WS] 收到用户消息，会话 ID: {}, 内容长度: {}", session_id, cloned_content.len());
+    if let Some(ref p) = provider {
+        tracing::info!("[WS] 提供商: {}, 模型: {}, 格式: {}", p.name, p.model, p.api_format);
+    }
+
+    std::thread::spawn(move || {
+        tracing::info!("[WS] 线程已启动，会话 ID: {}", session_id);
+
+        let result = (|| -> Result<(), String> {
+            let mut guard = sessions.lock();
+            let Some(session) = guard.get_mut(&session_id) else {
+                tracing::error!("[WS] 会话不存在: {}", session_id);
+                return Err("会话不存在".to_string());
+            };
+
+            if session.is_processing {
+                drop(guard);
+                WebSession::push_response(
+                    &sessions,
+                    &session_id,
+                    WsResponse::Error {
+                        error: "正在处理请求，请稍候...".to_string(),
+                    },
+                );
+                return Err("正在处理中".to_string());
+            }
+
+            session.is_processing = true;
+            let system_prompt = session.system_prompt.clone();
+            let permission_mode = session.permission_mode;
+
+            // Determine the model to use: provider model takes priority over session model
+            let model = provider.as_ref()
+                .map(|p| p.model.clone())
+                .filter(|m| !m.is_empty())
+                .unwrap_or_else(|| session.model.clone());
+
+            tracing::info!("[WS] 添加用户消息到会话...");
+            session
+                .session
+                .push_user_text(&cloned_content)
+                .map_err(|e| format!("添加消息失败: {}", e))?;
+
+            let messages = session.session.messages.clone();
+            drop(guard);
+
+            tracing::info!(
+                "[WS] 开始对话轮次，模型: {}, 消息数: {}, 系统提示段落: {}",
+                model,
+                messages.len(),
+                system_prompt.len()
+            );
+
+            run_conversation_turn(
+                &sessions,
+                &session_id,
+                &model,
+                &system_prompt,
+                messages,
+                permission_mode,
+                provider,
+            )
+        })();
+
+        let mut guard = sessions.lock();
+        if let Some(session) = guard.get_mut(&session_id) {
+            session.is_processing = false;
+        }
+
+        match result {
+            Ok(()) => {
+                tracing::info!("[WS] 对话完成，会话 ID: {}", session_id);
+            }
+            Err(ref e) => {
+                tracing::error!("[WS] 对话失败: {}", e);
+                drop(guard);
+                WebSession::push_response(
+                    &sessions,
+                    &session_id,
+                    WsResponse::StreamError {
+                        error: format!("对话失败: {}", e),
+                    },
+                );
+            }
+        }
+    });
+}
+
+fn run_conversation_turn(
+    sessions: &SessionStore,
+    session_id: &str,
+    _model: &str,
+    system_prompt: &[String],
+    messages: Vec<ConversationMessage>,
+    _permission_mode: PermissionMode,
+    provider: Option<ProviderConfig>,
+) -> Result<(), String> {
+    use api::{
+        AnthropicClient, AuthSource, ContentBlockDelta, InputContentBlock, InputMessage,
+        MessageRequest, OutputContentBlock, StreamEvent, ToolResultContentBlock,
+    };
+
+    // Get API key, base URL, and model from provider config or env vars
+    let (api_key, base_url, api_format, model) = match provider {
+        Some(p) => {
+            if p.api_key.is_empty() {
+                return Err(format!("提供商 '{}' 的 API 密钥未设置", p.name));
+            }
+            if p.model.is_empty() {
+                return Err(format!("提供商 '{}' 的模型未设置", p.name));
+            }
+            (p.api_key, p.base_url, p.api_format, p.model)
+        }
+        None => {
+            let key = std::env::var("ANTHROPIC_API_KEY")
+                .or_else(|_| std::env::var("CLAUDE_API_KEY"))
+                .map_err(|_| "未设置 ANTHROPIC_API_KEY 或 CLAUDE_API_KEY 环境变量".to_string())?;
+            (key, "https://api.anthropic.com".to_string(), "anthropic".to_string(), _model.to_string())
+        }
+    };
+
+    tracing::info!("[API] 密钥长度: {}, Base URL: {}, 格式: {}", api_key.len(), base_url, api_format);
+    tracing::info!("[API] 模型: {}", model);
+    tracing::info!("[API] 消息数: {}", messages.len());
+
+    if messages.is_empty() {
+        return Err("没有可发送的消息".to_string());
+    }
+
+    let runtime = tokio::runtime::Runtime::new()
+        .map_err(|e| format!("创建运行时失败: {}", e))?;
+
+    runtime.block_on(async {
+        tracing::info!("[API] 创建客户端...");
+        let client = AnthropicClient::from_auth(AuthSource::ApiKey(api_key.clone()));
+
+        let max_tokens = if model.contains("opus") {
+            32_000u32
+        } else {
+            64_000u32
+        };
+
+        let converted = convert_messages(&messages);
+        tracing::info!("[API] 转换后消息数: {}", converted.len());
+
+        let system_text = if system_prompt.is_empty() {
+            "You are a helpful coding assistant.".to_string()
+        } else {
+            system_prompt.join("\n\n")
+        };
+
+        let message_request = MessageRequest {
+            model: model.to_string(),
+            max_tokens,
+            messages: converted,
+            system: Some(system_text),
+            tools: None,
+            tool_choice: None,
+            stream: true,
+        };
+
+        tracing::info!("[API] 发送请求到 API...");
+        
+        let client = AnthropicClient::from_auth(AuthSource::ApiKey(api_key))
+            .with_base_url(&base_url);
+        
+        let mut stream = client
+            .stream_message(&message_request)
+            .await
+            .map_err(|e| {
+                tracing::error!("[API] 请求失败: {}", e);
+                format!("API 请求失败: {}", e)
+            })?;
+
+        tracing::info!("[API] 流已建立，开始读取...");
+
+        let mut full_text = String::new();
+        let mut usage = None;
+        let mut pending_tool: Option<(String, String, String)> = None;
+        let mut event_count = 0u32;
+
+        loop {
+            match stream.next_event().await {
+                Ok(Some(event)) => {
+                    event_count += 1;
+                    if event_count % 20 == 0 {
+                        tracing::info!("[API] 已处理 {} 事件，文本长度: {}", event_count, full_text.len());
+                    }
+
+                    match event {
+                        StreamEvent::MessageStart(_) => {
+                            tracing::info!("[API] MessageStart");
+                        }
+                        StreamEvent::ContentBlockStart(start) => {
+                            tracing::info!("[API] ContentBlockStart");
+                            if let OutputContentBlock::ToolUse { name, id, .. } = start.content_block {
+                                pending_tool = Some((id.clone(), name.clone(), String::new()));
+                            }
+                        }
+                        StreamEvent::ContentBlockDelta(delta) => match delta.delta {
+                            ContentBlockDelta::TextDelta { text } => {
+                                full_text.push_str(&text);
+                                WebSession::push_response(
+                                    sessions,
+                                    session_id,
+                                    WsResponse::StreamDelta { content: text },
+                                );
+                            }
+                            ContentBlockDelta::InputJsonDelta { partial_json } => {
+                                if let Some((_, _, input)) = &mut pending_tool {
+                                    input.push_str(&partial_json);
+                                }
+                            }
+                            _ => {}
+                        },
+                        StreamEvent::ContentBlockStop(_) => {
+                            if let Some((id, name, input)) = pending_tool.take() {
+                                WebSession::push_response(
+                                    sessions,
+                                    session_id,
+                                    WsResponse::Message {
+                                        role: "tool_use".to_string(),
+                                        content: format!("调用工具: {} ({})", name, input),
+                                    },
+                                );
+                            }
+                        }
+                        StreamEvent::MessageDelta(delta) => {
+                            usage = Some(serde_json::json!({
+                                "input_tokens": delta.usage.input_tokens,
+                                "output_tokens": delta.usage.output_tokens,
+                                "cache_creation_input_tokens": delta.usage.cache_creation_input_tokens,
+                                "cache_read_input_tokens": delta.usage.cache_read_input_tokens,
+                            }));
+                        }
+                        StreamEvent::MessageStop(_) => {
+                            tracing::info!("[API] MessageStop");
+                        }
+                    }
+                }
+                Ok(None) => {
+                    tracing::info!("[API] 流结束 (None)");
+                    break;
+                }
+                Err(e) => {
+                    tracing::error!("[API] 流读取错误: {}", e);
+                    return Err(format!("读取流失败: {}", e));
+                }
+            }
+        }
+
+        tracing::info!(
+            "[API] 完成 - 总事件: {}, 文本长度: {}",
+            event_count,
+            full_text.len()
+        );
+
+        if !full_text.is_empty() {
+            let mut guard = sessions.lock();
+            if let Some(session) = guard.get_mut(session_id) {
+                session.message_history.push(crate::session::ChatMessage {
+                    role: "assistant".to_string(),
+                    content: full_text.clone(),
+                    timestamp: current_timestamp_ms(),
+                });
+            }
+        }
+
+        WebSession::push_response(
+            sessions,
+            session_id,
+            WsResponse::StreamDone {
+                content: full_text,
+                usage,
+            },
+        );
+
+        Ok(())
+    })
+}
+
+fn convert_messages(messages: &[ConversationMessage]) -> Vec<api::InputMessage> {
+    messages
+        .iter()
+        .filter_map(|msg| {
+            let blocks: Vec<api::InputContentBlock> = msg
+                .blocks
+                .iter()
+                .filter_map(|block| match block {
+                    ContentBlock::Text { text } => Some(api::InputContentBlock::Text {
+                        text: text.clone(),
+                    }),
+                    ContentBlock::ToolUse { id, name, input } => {
+                        Some(api::InputContentBlock::ToolUse {
+                            id: id.clone(),
+                            name: name.clone(),
+                            input: serde_json::from_str(input).unwrap_or(serde_json::json!({})),
+                        })
+                    }
+                    ContentBlock::ToolResult {
+                        tool_use_id,
+                        output,
+                        is_error,
+                        ..
+                    } => Some(api::InputContentBlock::ToolResult {
+                        tool_use_id: tool_use_id.clone(),
+                        content: vec![api::ToolResultContentBlock::Text {
+                            text: output.clone(),
+                        }],
+                        is_error: *is_error,
+                    }),
+                })
+                .collect();
+
+            if blocks.is_empty() {
+                return None;
+            }
+
+            let role = match msg.role {
+                runtime::MessageRole::User => "user".to_string(),
+                runtime::MessageRole::Assistant => "assistant".to_string(),
+                runtime::MessageRole::Tool => "user".to_string(),
+                runtime::MessageRole::System => "user".to_string(),
+            };
+
+            Some(api::InputMessage { role, content: blocks })
+        })
+        .collect()
+}
+
+fn handle_new_session(sessions: &SessionStore, _session_id: &str) {
+    WebSession::push_response(
+        sessions,
+        "",
+        WsResponse::Info {
+            message: "新会话功能：请刷新页面创建新会话".to_string(),
+        },
+    );
+}
+
+fn handle_get_status(sessions: &SessionStore, session_id: &str) {
+    let guard = sessions.lock();
+    if let Some(session) = guard.get(session_id) {
+        WebSession::push_response(
+            sessions,
+            session_id,
+            WsResponse::Status {
+                session_id: session.id.clone(),
+                model: session.model.clone(),
+                permission_mode: session.permission_mode.as_str().to_string(),
+                message_count: session.session.messages.len(),
+            },
+        );
+    } else {
+        WebSession::push_response(
+            sessions,
+            session_id,
+            WsResponse::Error {
+                error: "会话不存在".to_string(),
+            },
+        );
+    }
+}
+
+fn handle_set_model(sessions: &SessionStore, session_id: &str, model: &str) {
+    let mut guard = sessions.lock();
+    if let Some(session) = guard.get_mut(session_id) {
+        session.model = model.to_string();
+        WebSession::push_response(
+            sessions,
+            session_id,
+            WsResponse::Info {
+                message: format!("模型已切换为: {}", model),
+            },
+        );
+    }
+}
+
+fn handle_set_permission_mode(sessions: &SessionStore, session_id: &str, mode: &str) {
+    let permission_mode = match mode {
+        "read-only" => PermissionMode::ReadOnly,
+        "workspace-write" => PermissionMode::WorkspaceWrite,
+        "danger-full-access" => PermissionMode::DangerFullAccess,
+        _ => {
+            WebSession::push_response(
+                sessions,
+                session_id,
+                WsResponse::Error {
+                    error: format!("不支持的权限模式: {}", mode),
+                },
+            );
+            return;
+        }
+    };
+
+    let mut guard = sessions.lock();
+    if let Some(session) = guard.get_mut(session_id) {
+        session.permission_mode = permission_mode;
+        WebSession::push_response(
+            sessions,
+            session_id,
+            WsResponse::Info {
+                message: format!("权限模式已切换为: {}", mode),
+            },
+        );
+    }
+}
+
+fn handle_clear_session(sessions: &SessionStore, session_id: &str) {
+    let mut guard = sessions.lock();
+    if let Some(session) = guard.get_mut(session_id) {
+        session.session = Session::new();
+        session.message_history.clear();
+        WebSession::push_response(
+            sessions,
+            session_id,
+            WsResponse::Info {
+                message: "会话已清空".to_string(),
+            },
+        );
+    }
+}
+
+fn current_timestamp_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}
