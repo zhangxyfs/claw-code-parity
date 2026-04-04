@@ -45,6 +45,8 @@ class ClawWebClient {
         this.providers = this.loadProviders();
         this.currentTheme = this.loadTheme();
         this.savedModel = this.loadSavedModel();
+        this.totalTokens = this.loadTotalTokens();
+        this.currentMessageCount = 0;
 
         this.initElements();
         if (!this.chatInput || !this.modelSelect || !this.configBtn) {
@@ -56,12 +58,12 @@ class ClawWebClient {
         this.initEventListeners();
         this.connect();
         this.updateModelSelect();
+        this.updateTokenDisplay();
     }
 
     loadTheme() {
         try { return localStorage.getItem('claw_theme') || 'dark'; } catch (e) { return 'dark'; }
     }
-
     saveTheme(theme) {
         try { localStorage.setItem('claw_theme', theme); } catch (e) {}
     }
@@ -69,9 +71,32 @@ class ClawWebClient {
     loadSavedModel() {
         try { return localStorage.getItem('claw_model') || ''; } catch (e) { return ''; }
     }
-
     saveModel(model) {
         try { localStorage.setItem('claw_model', model); } catch (e) {}
+    }
+
+    loadTotalTokens() {
+        try { return parseInt(localStorage.getItem('claw_total_tokens') || '0', 10); } catch (e) { return 0; }
+    }
+    addTokens(count) {
+        this.totalTokens += count;
+        try { localStorage.setItem('claw_total_tokens', String(this.totalTokens)); } catch (e) {}
+        this.updateTokenDisplay();
+    }
+    resetTokens() {
+        this.totalTokens = 0;
+        try { localStorage.setItem('claw_total_tokens', '0'); } catch (e) {}
+        this.updateTokenDisplay();
+    }
+    updateTokenDisplay() {
+        if (this.tokenCountValue) {
+            if (this.totalTokens > 0) {
+                this.tokenCountValue.textContent = this.totalTokens.toLocaleString();
+                this.tokenCountValue.style.color = '';
+            } else {
+                this.tokenCountValue.textContent = '0';
+            }
+        }
     }
 
     applyTheme(themeId) {
@@ -95,9 +120,15 @@ class ClawWebClient {
         } catch (e) { console.error('Load config failed:', e); }
         return JSON.parse(JSON.stringify(DEFAULT_PROVIDERS));
     }
-
     saveProviders() {
         try { localStorage.setItem('claw_providers', JSON.stringify(this.providers)); } catch (e) {}
+    }
+
+    loadSystemPrompt() {
+        try { return localStorage.getItem('claw_system_prompt') || ''; } catch (e) { return ''; }
+    }
+    saveSystemPrompt(prompt) {
+        try { localStorage.setItem('claw_system_prompt', prompt); } catch (e) {}
     }
 
     initElements() {
@@ -112,6 +143,7 @@ class ClawWebClient {
         this.statusText = document.getElementById('status-text');
         this.sessionIdValue = document.querySelector('#session-id .value');
         this.messageCountValue = document.querySelector('#message-count .value');
+        this.tokenCountValue = document.querySelector('#token-count .value');
         this.configModal = document.getElementById('config-modal');
         this.modalCloseBtn = document.getElementById('modal-close-btn');
         this.modalCancelBtn = document.getElementById('modal-cancel-btn');
@@ -127,31 +159,28 @@ class ClawWebClient {
             if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); e.stopPropagation(); this.sendMessage(); }
         });
         this.chatInput.addEventListener('input', () => this.autoResizeInput());
-        
         this.modelSelect.addEventListener('change', () => {
             this.saveModel(this.modelSelect.value);
             this.send({ type: 'set_model', model: this.modelSelect.value });
         });
-        
         this.permissionSelect.addEventListener('change', () => {
             this.send({ type: 'set_permission_mode', mode: this.permissionSelect.value });
         });
-        
         this.clearSessionBtn.addEventListener('click', () => {
-            if (confirm('确定要清空当前会话吗？')) this.send({ type: 'clear_session' });
+            if (confirm('确定要清空当前会话吗？')) {
+                this.resetTokens();
+                this.send({ type: 'clear_session' });
+            }
         });
-        
         this.configBtn.addEventListener('click', () => this.openConfigModal());
         this.modalCloseBtn.addEventListener('click', () => this.closeConfigModal());
         this.modalCancelBtn.addEventListener('click', () => this.closeConfigModal());
         this.modalSaveBtn.addEventListener('click', () => this.saveConfig());
         this.addProviderBtn.addEventListener('click', () => this.addProvider());
-        
         this.configModal.addEventListener('click', (e) => { if (e.target === this.configModal) this.closeConfigModal(); });
         document.addEventListener('keydown', (e) => {
             if (e.key === 'Escape' && this.configModal.classList.contains('active')) this.closeConfigModal();
         });
-        
         document.querySelectorAll('.suggestion-btn').forEach(btn => {
             btn.addEventListener('click', () => {
                 this.chatInput.value = btn.getAttribute('data-text');
@@ -197,24 +226,21 @@ class ClawWebClient {
         this.isProcessing = true;
         this.sendBtn.disabled = true;
         this.addMessage('user', content);
-        
-        // Find the provider config for the selected model
+        this.currentMessageCount++;
+        this.updateMessageCountDisplay();
+
         const selectedModel = this.modelSelect.value;
         let provider = null;
         for (const p of this.providers) {
             if (p.models.includes(selectedModel)) {
-                provider = {
-                    name: p.name,
-                    api_key: p.apiKey,
-                    base_url: p.baseUrl,
-                    api_format: p.apiFormat,
-                    model: selectedModel
-                };
+                provider = { name: p.name, api_key: p.apiKey, base_url: p.baseUrl, api_format: p.apiFormat, model: selectedModel };
                 break;
             }
         }
-        
-        this.send({ type: 'chat_message', content: content, provider: provider });
+
+        const systemPrompt = this.loadSystemPrompt();
+
+        this.send({ type: 'chat_message', content: content, provider: provider, system_prompt: systemPrompt || null });
         this.chatInput.value = '';
         this.autoResizeInput();
         this.showTypingIndicator();
@@ -222,19 +248,56 @@ class ClawWebClient {
 
     handleMessage(data) {
         switch (data.type) {
-            case 'session_created': this.sessionIdValue.textContent = data.session_id; this.showToast('新会话已创建', 'success'); break;
-            case 'message': this.removeTypingIndicator(); this.addMessage(data.role, data.content); break;
-            case 'stream_delta': this.removeTypingIndicator(); this.appendToAssistantMessage(data.content); break;
+            case 'session_created':
+                this.sessionIdValue.textContent = data.session_id;
+                this.showToast('新会话已创建', 'success');
+                break;
+            case 'message':
+                this.removeTypingIndicator();
+                this.addMessage(data.role, data.content);
+                this.currentMessageCount++;
+                this.updateMessageCountDisplay();
+                break;
+            case 'stream_delta':
+                this.removeTypingIndicator();
+                this.appendToAssistantMessage(data.content);
+                break;
             case 'stream_done':
-                this.isProcessing = false; this.sendBtn.disabled = false;
-                if (data.usage) this.showToast(`完成 - 消耗 ${(data.usage.input_tokens || 0) + (data.usage.output_tokens || 0)} tokens`, 'info');
+                this.isProcessing = false;
+                this.sendBtn.disabled = false;
+                if (data.usage) {
+                    const inputTokens = data.usage.input_tokens || 0;
+                    const outputTokens = data.usage.output_tokens || 0;
+                    const total = inputTokens + outputTokens;
+                    this.addTokens(total);
+                    this.showToast(`完成 - 消耗 ${total.toLocaleString()} tokens`, 'info');
+                }
                 break;
             case 'stream_error':
-                this.isProcessing = false; this.sendBtn.disabled = false; this.removeTypingIndicator();
-                this.addMessage('assistant', `错误: ${data.error}`); this.showToast(data.error, 'error'); break;
-            case 'status': this.sessionIdValue.textContent = data.session_id; this.messageCountValue.textContent = data.message_count; break;
-            case 'error': this.addMessage('assistant', `系统错误: ${data.error}`); this.showToast(data.error, 'error'); break;
-            case 'info': this.showToast(data.message, 'info'); break;
+                this.isProcessing = false;
+                this.sendBtn.disabled = false;
+                this.removeTypingIndicator();
+                this.addMessage('assistant', `错误: ${data.error}`);
+                this.showToast(data.error, 'error');
+                break;
+            case 'status':
+                this.sessionIdValue.textContent = data.session_id;
+                this.currentMessageCount = data.message_count;
+                this.updateMessageCountDisplay();
+                break;
+            case 'error':
+                this.addMessage('assistant', `系统错误: ${data.error}`);
+                this.showToast(data.error, 'error');
+                break;
+            case 'info':
+                this.showToast(data.message, 'info');
+                break;
+        }
+    }
+
+    updateMessageCountDisplay() {
+        if (this.messageCountValue) {
+            this.messageCountValue.textContent = this.currentMessageCount;
         }
     }
 
@@ -293,7 +356,12 @@ class ClawWebClient {
     autoResizeInput() { this.chatInput.style.height = 'auto'; this.chatInput.style.height = Math.min(this.chatInput.scrollHeight, 150) + 'px'; }
     scrollToBottom() { this.chatMessages.scrollTop = this.chatMessages.scrollHeight; }
 
-    openConfigModal() { this.renderThemeGrid(); this.renderProviderList(); this.configModal.classList.add('active'); }
+    openConfigModal() {
+        this.renderThemeGrid();
+        this.renderProviderList();
+        this.renderSystemPrompt();
+        this.configModal.classList.add('active');
+    }
     closeConfigModal() { this.configModal.classList.remove('active'); }
 
     renderThemeGrid() {
@@ -314,6 +382,15 @@ class ClawWebClient {
         });
     }
 
+    renderSystemPrompt() {
+        const section = document.getElementById('system-prompt-section');
+        if (!section) return;
+        const textarea = document.getElementById('system-prompt-input');
+        if (textarea) {
+            textarea.value = this.loadSystemPrompt();
+        }
+    }
+
     renderProviderList() {
         this.providerList.innerHTML = '';
         this.providers.forEach((p, i) => this.providerList.appendChild(this.createProviderCard(p, i)));
@@ -321,7 +398,6 @@ class ClawWebClient {
 
     createProviderCard(p, idx) {
         const card = document.createElement('div'); card.className = 'provider-card';
-        
         const hdr = document.createElement('div'); hdr.className = 'provider-card-header';
         const ni = document.createElement('input'); ni.type = 'text'; ni.className = 'provider-name-input'; ni.value = p.name; ni.placeholder = '厂商名称';
         ni.addEventListener('change', () => { this.providers[idx].name = ni.value; });
@@ -389,8 +465,14 @@ class ClawWebClient {
     saveConfig() {
         this.providers = this.providers.filter(p => p.name.trim() !== '');
         this.providers.forEach(p => { p.models = p.models.filter(m => m.trim() !== ''); });
-        this.saveProviders(); this.saveTheme(this.currentTheme);
-        this.updateModelSelect(); this.closeConfigModal();
+        this.saveProviders();
+        this.saveTheme(this.currentTheme);
+
+        const sysPrompt = document.getElementById('system-prompt-input');
+        if (sysPrompt) this.saveSystemPrompt(sysPrompt.value);
+
+        this.updateModelSelect();
+        this.closeConfigModal();
         this.showToast('配置已保存', 'success');
     }
 

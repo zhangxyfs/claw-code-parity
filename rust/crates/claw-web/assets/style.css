@@ -89,6 +89,11 @@ body {
     font-family: monospace;
 }
 
+#token-count .value {
+    color: var(--accent-primary);
+    font-weight: 600;
+}
+
 .setting-group {
     margin-bottom: 16px;
 }
@@ -824,4 +829,27 @@ body {
 .add-model-btn:hover {
     color: var(--text-primary);
     border-color: var(--accent-primary);
+}
+
+.system-prompt-textarea {
+    width: 100%;
+    min-height: 120px;
+    padding: 12px;
+    background: var(--bg-input);
+    border: 1px solid var(--border-color);
+    border-radius: 6px;
+    color: var(--text-primary);
+    font-size: 0.85rem;
+    font-family: 'Consolas', 'Monaco', monospace;
+    line-height: 1.5;
+    resize: vertical;
+}
+
+.system-prompt-textarea:focus {
+    outline: none;
+    border-color: var(--accent-primary);
+}
+
+.system-prompt-textarea::placeholder {
+    color: var(--text-muted);
 }

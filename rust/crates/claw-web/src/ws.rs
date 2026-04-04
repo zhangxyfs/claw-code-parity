@@ -20,6 +20,7 @@ pub enum WsRequest {
     ChatMessage {
         content: String,
         provider: Option<ProviderConfig>,
+        system_prompt: Option<String>,
     },
     NewSession,
     GetStatus,
@@ -28,6 +29,9 @@ pub enum WsRequest {
     },
     SetPermissionMode {
         mode: String,
+    },
+    SetSystemPrompt {
+        prompt: String,
     },
     ClearSession,
 }
@@ -76,8 +80,8 @@ impl WsResponse {
 
 pub fn handle_ws_message(sessions: &SessionStore, session_id: &str, request: WsRequest) {
     match request {
-        WsRequest::ChatMessage { content, provider } => {
-            handle_chat_message(sessions, session_id, &content, provider);
+        WsRequest::ChatMessage { content, provider, system_prompt } => {
+            handle_chat_message(sessions, session_id, &content, provider, system_prompt);
         }
         WsRequest::NewSession => {
             handle_new_session(sessions, session_id);
@@ -91,6 +95,9 @@ pub fn handle_ws_message(sessions: &SessionStore, session_id: &str, request: WsR
         WsRequest::SetPermissionMode { mode } => {
             handle_set_permission_mode(sessions, session_id, &mode);
         }
+        WsRequest::SetSystemPrompt { prompt } => {
+            handle_set_system_prompt(sessions, session_id, &prompt);
+        }
         WsRequest::ClearSession => {
             handle_clear_session(sessions, session_id);
         }
@@ -102,6 +109,7 @@ fn handle_chat_message(
     session_id: &str,
     content: &str,
     provider: Option<ProviderConfig>,
+    system_prompt: Option<String>,
 ) {
     let cloned_content = content.to_string();
     let sessions = sessions.clone();
@@ -109,7 +117,7 @@ fn handle_chat_message(
 
     tracing::info!("[WS] 收到用户消息，会话 ID: {}, 内容长度: {}", session_id, cloned_content.len());
     if let Some(ref p) = provider {
-        tracing::info!("[WS] 提供商: {}, 模型: {}, 格式: {}", p.name, p.model, p.api_format);
+        tracing::info!("[WS] 提供商: {}, 模型: {}, 格式: {}, Base URL: {}", p.name, p.model, p.api_format, p.base_url);
     }
 
     std::thread::spawn(move || {
@@ -135,14 +143,18 @@ fn handle_chat_message(
             }
 
             session.is_processing = true;
-            let system_prompt = session.system_prompt.clone();
             let permission_mode = session.permission_mode;
 
-            // Determine the model to use: provider model takes priority over session model
             let model = provider.as_ref()
                 .map(|p| p.model.clone())
                 .filter(|m| !m.is_empty())
                 .unwrap_or_else(|| session.model.clone());
+
+            let system_prompt = system_prompt
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| session.system_prompt.join("\n\n"));
+            let prompt_len = system_prompt.len();
+            let system_prompt_vec = vec![system_prompt];
 
             tracing::info!("[WS] 添加用户消息到会话...");
             session
@@ -154,17 +166,17 @@ fn handle_chat_message(
             drop(guard);
 
             tracing::info!(
-                "[WS] 开始对话轮次，模型: {}, 消息数: {}, 系统提示段落: {}",
+                "[WS] 开始对话轮次，模型: {}, 消息数: {}, 系统提示长度: {}",
                 model,
                 messages.len(),
-                system_prompt.len()
+                prompt_len
             );
 
             run_conversation_turn(
                 &sessions,
                 &session_id,
                 &model,
-                &system_prompt,
+                &system_prompt_vec,
                 messages,
                 permission_mode,
                 provider,
@@ -198,18 +210,12 @@ fn handle_chat_message(
 fn run_conversation_turn(
     sessions: &SessionStore,
     session_id: &str,
-    _model: &str,
+    _session_model: &str,
     system_prompt: &[String],
     messages: Vec<ConversationMessage>,
     _permission_mode: PermissionMode,
     provider: Option<ProviderConfig>,
 ) -> Result<(), String> {
-    use api::{
-        AnthropicClient, AuthSource, ContentBlockDelta, InputContentBlock, InputMessage,
-        MessageRequest, OutputContentBlock, StreamEvent, ToolResultContentBlock,
-    };
-
-    // Get API key, base URL, and model from provider config or env vars
     let (api_key, base_url, api_format, model) = match provider {
         Some(p) => {
             if p.api_key.is_empty() {
@@ -224,12 +230,11 @@ fn run_conversation_turn(
             let key = std::env::var("ANTHROPIC_API_KEY")
                 .or_else(|_| std::env::var("CLAUDE_API_KEY"))
                 .map_err(|_| "未设置 ANTHROPIC_API_KEY 或 CLAUDE_API_KEY 环境变量".to_string())?;
-            (key, "https://api.anthropic.com".to_string(), "anthropic".to_string(), _model.to_string())
+            (key, "https://api.anthropic.com".to_string(), "anthropic".to_string(), _session_model.to_string())
         }
     };
 
-    tracing::info!("[API] 密钥长度: {}, Base URL: {}, 格式: {}", api_key.len(), base_url, api_format);
-    tracing::info!("[API] 模型: {}", model);
+    tracing::info!("[API] 密钥长度: {}, Base URL: {}, 格式: {}, 模型: {}", api_key.len(), base_url, api_format, model);
     tracing::info!("[API] 消息数: {}", messages.len());
 
     if messages.is_empty() {
@@ -240,152 +245,461 @@ fn run_conversation_turn(
         .map_err(|e| format!("创建运行时失败: {}", e))?;
 
     runtime.block_on(async {
-        tracing::info!("[API] 创建客户端...");
-        let client = AnthropicClient::from_auth(AuthSource::ApiKey(api_key.clone()));
+        match api_format.as_str() {
+            "openai-compatible" | "openai-responses" => {
+                call_openai_compatible(
+                    sessions, session_id, &api_key, &base_url, &model,
+                    system_prompt, &messages,
+                ).await
+            }
+            "anthropic" => {
+                call_anthropic(
+                    sessions, session_id, &api_key, &base_url, &model,
+                    system_prompt, &messages,
+                ).await
+            }
+            "google" => {
+                call_google(
+                    sessions, session_id, &api_key, &base_url, &model,
+                    system_prompt, &messages,
+                ).await
+            }
+            "bedrock" => {
+                call_anthropic(
+                    sessions, session_id, &api_key, &base_url, &model,
+                    system_prompt, &messages,
+                ).await
+            }
+            other => {
+                tracing::warn!("[API] 未知接口格式: {}, 使用 Anthropic 格式", other);
+                call_anthropic(
+                    sessions, session_id, &api_key, &base_url, &model,
+                    system_prompt, &messages,
+                ).await
+            }
+        }
+    })
+}
 
-        let max_tokens = if model.contains("opus") {
-            32_000u32
-        } else {
-            64_000u32
-        };
+async fn call_anthropic(
+    sessions: &SessionStore,
+    session_id: &str,
+    api_key: &str,
+    base_url: &str,
+    model: &str,
+    system_prompt: &[String],
+    messages: &[ConversationMessage],
+) -> Result<(), String> {
+    use api::{AnthropicClient, AuthSource, ContentBlockDelta, InputContentBlock, InputMessage, MessageRequest, OutputContentBlock, StreamEvent, ToolResultContentBlock};
 
-        let converted = convert_messages(&messages);
-        tracing::info!("[API] 转换后消息数: {}", converted.len());
+    tracing::info!("[API] 使用 Anthropic 格式调用...");
+    let client = AnthropicClient::from_auth(AuthSource::ApiKey(api_key.to_string()))
+        .with_base_url(base_url);
 
-        let system_text = if system_prompt.is_empty() {
-            "You are a helpful coding assistant.".to_string()
-        } else {
-            system_prompt.join("\n\n")
-        };
+    let max_tokens = if model.contains("opus") { 32_000u32 } else { 64_000u32 };
+    let converted = convert_messages(messages);
+    let system_text = if system_prompt.is_empty() {
+        "You are a helpful coding assistant.".to_string()
+    } else {
+        system_prompt.join("\n\n")
+    };
 
-        let message_request = MessageRequest {
-            model: model.to_string(),
-            max_tokens,
-            messages: converted,
-            system: Some(system_text),
-            tools: None,
-            tool_choice: None,
-            stream: true,
-        };
+    let message_request = MessageRequest {
+        model: model.to_string(),
+        max_tokens,
+        messages: converted,
+        system: Some(system_text),
+        tools: None,
+        tool_choice: None,
+        stream: true,
+    };
 
-        tracing::info!("[API] 发送请求到 API...");
-        
-        let client = AnthropicClient::from_auth(AuthSource::ApiKey(api_key))
-            .with_base_url(&base_url);
-        
-        let mut stream = client
-            .stream_message(&message_request)
-            .await
-            .map_err(|e| {
-                tracing::error!("[API] 请求失败: {}", e);
-                format!("API 请求失败: {}", e)
-            })?;
+    let mut stream = client.stream_message(&message_request).await
+        .map_err(|e| { tracing::error!("[API] 请求失败: {}", e); format!("API 请求失败: {}", e) })?;
 
-        tracing::info!("[API] 流已建立，开始读取...");
+    // Wrap in the api::MessageStream enum
+    let mut wrapped_stream = api::MessageStream::Anthropic(stream);
+    stream_anthropic_events(sessions, session_id, &mut wrapped_stream).await
+}
 
-        let mut full_text = String::new();
-        let mut usage = None;
-        let mut pending_tool: Option<(String, String, String)> = None;
-        let mut event_count = 0u32;
+async fn call_openai_compatible(
+    sessions: &SessionStore,
+    session_id: &str,
+    api_key: &str,
+    base_url: &str,
+    model: &str,
+    system_prompt: &[String],
+    messages: &[ConversationMessage],
+) -> Result<(), String> {
+    use runtime::ContentBlock;
 
-        loop {
-            match stream.next_event().await {
-                Ok(Some(event)) => {
-                    event_count += 1;
-                    if event_count % 20 == 0 {
-                        tracing::info!("[API] 已处理 {} 事件，文本长度: {}", event_count, full_text.len());
+    tracing::info!("[API] 使用 OpenAI Compatible 格式调用...");
+
+    let mut openai_messages: Vec<serde_json::Value> = Vec::new();
+
+    if !system_prompt.is_empty() {
+        openai_messages.push(serde_json::json!({
+            "role": "system",
+            "content": system_prompt.join("\n\n")
+        }));
+    }
+
+    for msg in messages {
+        for block in &msg.blocks {
+            match block {
+                ContentBlock::Text { text } => {
+                    let role = match msg.role {
+                        runtime::MessageRole::User => "user",
+                        runtime::MessageRole::Assistant => "assistant",
+                        runtime::MessageRole::Tool => "tool",
+                        runtime::MessageRole::System => "system",
+                    };
+                    openai_messages.push(serde_json::json!({ "role": role, "content": text }));
+                }
+                ContentBlock::ToolUse { id, name, input } => {
+                    openai_messages.push(serde_json::json!({
+                        "role": "assistant",
+                        "tool_calls": [{
+                            "id": id, "type": "function",
+                            "function": { "name": name, "arguments": input }
+                        }]
+                    }));
+                }
+                ContentBlock::ToolResult { tool_use_id, output, .. } => {
+                    openai_messages.push(serde_json::json!({
+                        "role": "tool",
+                        "tool_call_id": tool_use_id,
+                        "content": output
+                    }));
+                }
+            }
+        }
+    }
+
+    let endpoint = if base_url.ends_with('/') {
+        format!("{}chat/completions", base_url)
+    } else {
+        format!("{}/chat/completions", base_url)
+    };
+
+    let body = serde_json::json!({
+        "model": model,
+        "messages": openai_messages,
+        "stream": true,
+        "max_tokens": 4096,
+    });
+
+    let http_client = reqwest::Client::new();
+    let response = http_client
+        .post(&endpoint)
+        .header("Authorization", format!("Bearer {}", api_key))
+        .header("Content-Type", "application/json")
+        .json(&body)
+        .send()
+        .await
+        .map_err(|e| format!("HTTP 请求失败: {}", e))?;
+
+    let status = response.status();
+    if !status.is_success() {
+        let error_text = response.text().await.unwrap_or_default();
+        return Err(format!("API 返回 {} : {}", status, error_text.chars().take(500).collect::<String>()));
+    }
+
+    let mut stream = response.bytes_stream();
+    use futures::StreamExt;
+    let mut full_text = String::new();
+    let mut buffer = String::new();
+    let mut event_count = 0u32;
+
+    while let Some(chunk_result) = stream.next().await {
+        let chunk = chunk_result.map_err(|e| format!("读取流失败: {}", e))?;
+        buffer.push_str(&String::from_utf8_lossy(&chunk));
+
+        while let Some(pos) = buffer.find("\n\n") {
+            let event = buffer[..pos].to_string();
+            buffer = buffer[pos + 2..].to_string();
+
+            for line in event.lines() {
+                if line.starts_with("data: ") {
+                    let data = &line[6..];
+                    if data == "[DONE]" {
+                        tracing::info!("[API] 流结束 [DONE]");
+                        WebSession::push_response(
+                            sessions, session_id,
+                            WsResponse::StreamDone { content: full_text.clone(), usage: None },
+                        );
+                        return Ok(());
                     }
 
-                    match event {
-                        StreamEvent::MessageStart(_) => {
-                            tracing::info!("[API] MessageStart");
-                        }
-                        StreamEvent::ContentBlockStart(start) => {
-                            tracing::info!("[API] ContentBlockStart");
-                            if let OutputContentBlock::ToolUse { name, id, .. } = start.content_block {
-                                pending_tool = Some((id.clone(), name.clone(), String::new()));
-                            }
-                        }
-                        StreamEvent::ContentBlockDelta(delta) => match delta.delta {
-                            ContentBlockDelta::TextDelta { text } => {
-                                full_text.push_str(&text);
-                                WebSession::push_response(
-                                    sessions,
-                                    session_id,
-                                    WsResponse::StreamDelta { content: text },
-                                );
-                            }
-                            ContentBlockDelta::InputJsonDelta { partial_json } => {
-                                if let Some((_, _, input)) = &mut pending_tool {
-                                    input.push_str(&partial_json);
+                    event_count += 1;
+                    if let Ok(json) = serde_json::from_str::<serde_json::Value>(data) {
+                        if let Some(choices) = json.get("choices").and_then(|c| c.as_array()) {
+                            for choice in choices {
+                                if let Some(delta) = choice.get("delta") {
+                                    if let Some(content) = delta.get("content").and_then(|c| c.as_str()) {
+                                        if !content.is_empty() {
+                                            full_text.push_str(content);
+                                            WebSession::push_response(
+                                                sessions, session_id,
+                                                WsResponse::StreamDelta { content: content.to_string() },
+                                            );
+                                        }
+                                    }
                                 }
                             }
-                            _ => {}
-                        },
-                        StreamEvent::ContentBlockStop(_) => {
-                            if let Some((id, name, input)) = pending_tool.take() {
-                                WebSession::push_response(
-                                    sessions,
-                                    session_id,
-                                    WsResponse::Message {
-                                        role: "tool_use".to_string(),
-                                        content: format!("调用工具: {} ({})", name, input),
-                                    },
-                                );
-                            }
                         }
-                        StreamEvent::MessageDelta(delta) => {
-                            usage = Some(serde_json::json!({
-                                "input_tokens": delta.usage.input_tokens,
-                                "output_tokens": delta.usage.output_tokens,
-                                "cache_creation_input_tokens": delta.usage.cache_creation_input_tokens,
-                                "cache_read_input_tokens": delta.usage.cache_read_input_tokens,
-                            }));
-                        }
-                        StreamEvent::MessageStop(_) => {
-                            tracing::info!("[API] MessageStop");
+                        if let Some(usage) = json.get("usage") {
+                            let usage_val = serde_json::json!({
+                                "input_tokens": usage.get("prompt_tokens").and_then(|v| v.as_u64()).unwrap_or(0),
+                                "output_tokens": usage.get("completion_tokens").and_then(|v| v.as_u64()).unwrap_or(0),
+                            });
+                            WebSession::push_response(
+                                sessions, session_id,
+                                WsResponse::StreamDone { content: full_text.clone(), usage: Some(usage_val) },
+                            );
                         }
                     }
                 }
-                Ok(None) => {
-                    tracing::info!("[API] 流结束 (None)");
-                    break;
-                }
-                Err(e) => {
-                    tracing::error!("[API] 流读取错误: {}", e);
-                    return Err(format!("读取流失败: {}", e));
+            }
+        }
+    }
+
+    tracing::info!("[API] 完成 - 总事件: {}, 文本长度: {}", event_count, full_text.len());
+
+    if !full_text.is_empty() {
+        let mut guard = sessions.lock();
+        if let Some(session) = guard.get_mut(session_id) {
+            session.message_history.push(crate::session::ChatMessage {
+                role: "assistant".to_string(),
+                content: full_text.clone(),
+                timestamp: current_timestamp_ms(),
+            });
+        }
+    }
+
+    WebSession::push_response(
+        sessions, session_id,
+        WsResponse::StreamDone { content: full_text, usage: None },
+    );
+    Ok(())
+}
+
+async fn call_google(
+    sessions: &SessionStore,
+    session_id: &str,
+    api_key: &str,
+    base_url: &str,
+    model: &str,
+    system_prompt: &[String],
+    messages: &[ConversationMessage],
+) -> Result<(), String> {
+    use runtime::ContentBlock;
+
+    tracing::info!("[API] 使用 Google Gemini 格式调用...");
+
+    let mut contents: Vec<serde_json::Value> = Vec::new();
+
+    for msg in messages {
+        let mut parts: Vec<serde_json::Value> = Vec::new();
+        for block in &msg.blocks {
+            if let ContentBlock::Text { text } = block {
+                parts.push(serde_json::json!({ "text": text }));
+            }
+        }
+        if !parts.is_empty() {
+            let role = match msg.role {
+                runtime::MessageRole::User => "user",
+                runtime::MessageRole::Assistant => "model",
+                _ => "user",
+            };
+            contents.push(serde_json::json!({ "role": role, "parts": parts }));
+        }
+    }
+
+    let mut body = serde_json::json!({
+        "contents": contents,
+        "generationConfig": { "maxOutputTokens": 4096 }
+    });
+
+    if !system_prompt.is_empty() {
+        body["systemInstruction"] = serde_json::json!({
+            "parts": [{ "text": system_prompt.join("\n\n") }]
+        });
+    }
+
+    let endpoint = if base_url.is_empty() || base_url == "https://generativelanguage.googleapis.com" {
+        format!("https://generativelanguage.googleapis.com/v1beta/models/{}:streamGenerateContent?key={}&alt=sse", model, api_key)
+    } else {
+        format!("{}/models/{}:streamGenerateContent?key={}&alt=sse", base_url.trim_end_matches('/'), model, api_key)
+    };
+
+    let http_client = reqwest::Client::new();
+    let response = http_client
+        .post(&endpoint)
+        .header("Content-Type", "application/json")
+        .json(&body)
+        .send()
+        .await
+        .map_err(|e| format!("HTTP 请求失败: {}", e))?;
+
+    let status = response.status();
+    if !status.is_success() {
+        let error_text = response.text().await.unwrap_or_default();
+        return Err(format!("API 返回 {} : {}", status, error_text.chars().take(500).collect::<String>()));
+    }
+
+    let mut stream = response.bytes_stream();
+    use futures::StreamExt;
+    let mut full_text = String::new();
+    let mut buffer = String::new();
+    let mut event_count = 0u32;
+
+    while let Some(chunk_result) = stream.next().await {
+        let chunk = chunk_result.map_err(|e| format!("读取流失败: {}", e))?;
+        buffer.push_str(&String::from_utf8_lossy(&chunk));
+
+        while let Some(pos) = buffer.find("\n\n") {
+            let event = buffer[..pos].to_string();
+            buffer = buffer[pos + 2..].to_string();
+
+            for line in event.lines() {
+                if line.starts_with("data: ") {
+                    let data = &line[6..];
+                    event_count += 1;
+
+                    if let Ok(json) = serde_json::from_str::<serde_json::Value>(data) {
+                        if let Some(candidates) = json.get("candidates").and_then(|c| c.as_array()) {
+                            for candidate in candidates {
+                                if let Some(content) = candidate.get("content") {
+                                    if let Some(parts) = content.get("parts").and_then(|p| p.as_array()) {
+                                        for part in parts {
+                                            if let Some(text) = part.get("text").and_then(|t| t.as_str()) {
+                                                if !text.is_empty() {
+                                                    full_text.push_str(text);
+                                                    WebSession::push_response(
+                                                        sessions, session_id,
+                                                        WsResponse::StreamDelta { content: text.to_string() },
+                                                    );
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
+    }
 
-        tracing::info!(
-            "[API] 完成 - 总事件: {}, 文本长度: {}",
-            event_count,
-            full_text.len()
-        );
+    tracing::info!("[API] 完成 - 总事件: {}, 文本长度: {}", event_count, full_text.len());
 
-        if !full_text.is_empty() {
-            let mut guard = sessions.lock();
-            if let Some(session) = guard.get_mut(session_id) {
-                session.message_history.push(crate::session::ChatMessage {
-                    role: "assistant".to_string(),
-                    content: full_text.clone(),
-                    timestamp: current_timestamp_ms(),
-                });
+    if !full_text.is_empty() {
+        let mut guard = sessions.lock();
+        if let Some(session) = guard.get_mut(session_id) {
+            session.message_history.push(crate::session::ChatMessage {
+                role: "assistant".to_string(),
+                content: full_text.clone(),
+                timestamp: current_timestamp_ms(),
+            });
+        }
+    }
+
+    WebSession::push_response(
+        sessions, session_id,
+        WsResponse::StreamDone { content: full_text, usage: None },
+    );
+    Ok(())
+}
+
+async fn stream_anthropic_events(
+    sessions: &SessionStore,
+    session_id: &str,
+    stream: &mut api::MessageStream,
+) -> Result<(), String> {
+    use api::{ContentBlockDelta, OutputContentBlock, StreamEvent};
+
+    tracing::info!("[API] 流已建立，开始读取...");
+
+    let mut full_text = String::new();
+    let mut usage = None;
+    let mut pending_tool: Option<(String, String, String)> = None;
+    let mut event_count = 0u32;
+
+    loop {
+        match stream.next_event().await {
+            Ok(Some(event)) => {
+                event_count += 1;
+                if event_count % 20 == 0 {
+                    tracing::info!("[API] 已处理 {} 事件，文本长度: {}", event_count, full_text.len());
+                }
+
+                match event {
+                    StreamEvent::MessageStart(_) => { tracing::info!("[API] MessageStart"); }
+                    StreamEvent::ContentBlockStart(start) => {
+                        tracing::info!("[API] ContentBlockStart");
+                        if let OutputContentBlock::ToolUse { name, id, .. } = start.content_block {
+                            pending_tool = Some((id.clone(), name.clone(), String::new()));
+                        }
+                    }
+                    StreamEvent::ContentBlockDelta(delta) => match delta.delta {
+                        ContentBlockDelta::TextDelta { text } => {
+                            full_text.push_str(&text);
+                            WebSession::push_response(sessions, session_id, WsResponse::StreamDelta { content: text });
+                        }
+                        ContentBlockDelta::InputJsonDelta { partial_json } => {
+                            if let Some((_, _, input)) = &mut pending_tool {
+                                input.push_str(&partial_json);
+                            }
+                        }
+                        _ => {}
+                    },
+                    StreamEvent::ContentBlockStop(_) => {
+                        if let Some((id, name, input)) = pending_tool.take() {
+                            WebSession::push_response(sessions, session_id, WsResponse::Message {
+                                role: "tool_use".to_string(),
+                                content: format!("调用工具: {} ({})", name, input),
+                            });
+                        }
+                    }
+                    StreamEvent::MessageDelta(delta) => {
+                        usage = Some(serde_json::json!({
+                            "input_tokens": delta.usage.input_tokens,
+                            "output_tokens": delta.usage.output_tokens,
+                            "cache_creation_input_tokens": delta.usage.cache_creation_input_tokens,
+                            "cache_read_input_tokens": delta.usage.cache_read_input_tokens,
+                        }));
+                    }
+                    StreamEvent::MessageStop(_) => { tracing::info!("[API] MessageStop"); }
+                }
+            }
+            Ok(None) => {
+                tracing::info!("[API] 流结束 (None)");
+                break;
+            }
+            Err(e) => {
+                tracing::error!("[API] 流读取错误: {}", e);
+                return Err(format!("读取流失败: {}", e));
             }
         }
+    }
 
-        WebSession::push_response(
-            sessions,
-            session_id,
-            WsResponse::StreamDone {
-                content: full_text,
-                usage,
-            },
-        );
+    tracing::info!("[API] 完成 - 总事件: {}, 文本长度: {}", event_count, full_text.len());
 
-        Ok(())
-    })
+    if !full_text.is_empty() {
+        let mut guard = sessions.lock();
+        if let Some(session) = guard.get_mut(session_id) {
+            session.message_history.push(crate::session::ChatMessage {
+                role: "assistant".to_string(),
+                content: full_text.clone(),
+                timestamp: current_timestamp_ms(),
+            });
+        }
+    }
+
+    WebSession::push_response(sessions, session_id, WsResponse::StreamDone { content: full_text, usage });
+    Ok(())
 }
 
 fn convert_messages(messages: &[ConversationMessage]) -> Vec<api::InputMessage> {
@@ -396,41 +710,31 @@ fn convert_messages(messages: &[ConversationMessage]) -> Vec<api::InputMessage> 
                 .blocks
                 .iter()
                 .filter_map(|block| match block {
-                    ContentBlock::Text { text } => Some(api::InputContentBlock::Text {
-                        text: text.clone(),
-                    }),
+                    ContentBlock::Text { text } => Some(api::InputContentBlock::Text { text: text.clone() }),
                     ContentBlock::ToolUse { id, name, input } => {
                         Some(api::InputContentBlock::ToolUse {
-                            id: id.clone(),
-                            name: name.clone(),
+                            id: id.clone(), name: name.clone(),
                             input: serde_json::from_str(input).unwrap_or(serde_json::json!({})),
                         })
                     }
-                    ContentBlock::ToolResult {
-                        tool_use_id,
-                        output,
-                        is_error,
-                        ..
-                    } => Some(api::InputContentBlock::ToolResult {
-                        tool_use_id: tool_use_id.clone(),
-                        content: vec![api::ToolResultContentBlock::Text {
-                            text: output.clone(),
-                        }],
-                        is_error: *is_error,
-                    }),
+                    ContentBlock::ToolResult { tool_use_id, output, is_error, .. } => {
+                        Some(api::InputContentBlock::ToolResult {
+                            tool_use_id: tool_use_id.clone(),
+                            content: vec![api::ToolResultContentBlock::Text { text: output.clone() }],
+                            is_error: *is_error,
+                        })
+                    }
                 })
                 .collect();
 
-            if blocks.is_empty() {
-                return None;
-            }
+            if blocks.is_empty() { return None; }
 
             let role = match msg.role {
-                runtime::MessageRole::User => "user".to_string(),
-                runtime::MessageRole::Assistant => "assistant".to_string(),
-                runtime::MessageRole::Tool => "user".to_string(),
-                runtime::MessageRole::System => "user".to_string(),
-            };
+                runtime::MessageRole::User => "user",
+                runtime::MessageRole::Assistant => "assistant",
+                runtime::MessageRole::Tool => "user",
+                runtime::MessageRole::System => "user",
+            }.to_string();
 
             Some(api::InputMessage { role, content: blocks })
         })
@@ -438,36 +742,19 @@ fn convert_messages(messages: &[ConversationMessage]) -> Vec<api::InputMessage> 
 }
 
 fn handle_new_session(sessions: &SessionStore, _session_id: &str) {
-    WebSession::push_response(
-        sessions,
-        "",
-        WsResponse::Info {
-            message: "新会话功能：请刷新页面创建新会话".to_string(),
-        },
-    );
+    WebSession::push_response(sessions, "", WsResponse::Info { message: "新会话功能：请刷新页面创建新会话".to_string() });
 }
 
 fn handle_get_status(sessions: &SessionStore, session_id: &str) {
     let guard = sessions.lock();
     if let Some(session) = guard.get(session_id) {
-        WebSession::push_response(
-            sessions,
-            session_id,
-            WsResponse::Status {
-                session_id: session.id.clone(),
-                model: session.model.clone(),
-                permission_mode: session.permission_mode.as_str().to_string(),
-                message_count: session.session.messages.len(),
-            },
-        );
+        WebSession::push_response(sessions, session_id, WsResponse::Status {
+            session_id: session.id.clone(), model: session.model.clone(),
+            permission_mode: session.permission_mode.as_str().to_string(),
+            message_count: session.session.messages.len(),
+        });
     } else {
-        WebSession::push_response(
-            sessions,
-            session_id,
-            WsResponse::Error {
-                error: "会话不存在".to_string(),
-            },
-        );
+        WebSession::push_response(sessions, session_id, WsResponse::Error { error: "会话不存在".to_string() });
     }
 }
 
@@ -475,13 +762,7 @@ fn handle_set_model(sessions: &SessionStore, session_id: &str, model: &str) {
     let mut guard = sessions.lock();
     if let Some(session) = guard.get_mut(session_id) {
         session.model = model.to_string();
-        WebSession::push_response(
-            sessions,
-            session_id,
-            WsResponse::Info {
-                message: format!("模型已切换为: {}", model),
-            },
-        );
+        WebSession::push_response(sessions, session_id, WsResponse::Info { message: format!("模型已切换为: {}", model) });
     }
 }
 
@@ -491,27 +772,22 @@ fn handle_set_permission_mode(sessions: &SessionStore, session_id: &str, mode: &
         "workspace-write" => PermissionMode::WorkspaceWrite,
         "danger-full-access" => PermissionMode::DangerFullAccess,
         _ => {
-            WebSession::push_response(
-                sessions,
-                session_id,
-                WsResponse::Error {
-                    error: format!("不支持的权限模式: {}", mode),
-                },
-            );
+            WebSession::push_response(sessions, session_id, WsResponse::Error { error: format!("不支持的权限模式: {}", mode) });
             return;
         }
     };
-
     let mut guard = sessions.lock();
     if let Some(session) = guard.get_mut(session_id) {
         session.permission_mode = permission_mode;
-        WebSession::push_response(
-            sessions,
-            session_id,
-            WsResponse::Info {
-                message: format!("权限模式已切换为: {}", mode),
-            },
-        );
+        WebSession::push_response(sessions, session_id, WsResponse::Info { message: format!("权限模式已切换为: {}", mode) });
+    }
+}
+
+fn handle_set_system_prompt(sessions: &SessionStore, session_id: &str, prompt: &str) {
+    let mut guard = sessions.lock();
+    if let Some(session) = guard.get_mut(session_id) {
+        session.system_prompt = vec![prompt.to_string()];
+        WebSession::push_response(sessions, session_id, WsResponse::Info { message: "系统提示词已更新".to_string() });
     }
 }
 
@@ -520,19 +796,10 @@ fn handle_clear_session(sessions: &SessionStore, session_id: &str) {
     if let Some(session) = guard.get_mut(session_id) {
         session.session = Session::new();
         session.message_history.clear();
-        WebSession::push_response(
-            sessions,
-            session_id,
-            WsResponse::Info {
-                message: "会话已清空".to_string(),
-            },
-        );
+        WebSession::push_response(sessions, session_id, WsResponse::Info { message: "会话已清空".to_string() });
     }
 }
 
 fn current_timestamp_ms() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis() as u64
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis() as u64
 }

@@ -25,6 +25,10 @@
                         <span class="label">消息数:</span>
                         <span class="value">0</span>
                     </div>
+                    <div id="token-count" class="info-item">
+                        <span class="label">Token 消耗:</span>
+                        <span class="value">0</span>
+                    </div>
                 </div>
 
                 <div class="settings-panel">
@@ -67,11 +71,7 @@
             </div>
 
             <div class="chat-input-area">
-                <textarea
-                    id="chat-input"
-                    placeholder="输入消息... (Shift+Enter 换行，Enter 发送)"
-                    rows="1"
-                ></textarea>
+                <textarea id="chat-input" placeholder="输入消息... (Shift+Enter 换行，Enter 发送)" rows="1"></textarea>
                 <button id="send-btn" class="btn btn-primary">
                     <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
                         <line x1="22" y1="2" x2="11" y2="13"></line>
@@ -92,6 +92,11 @@
                 <div class="config-section">
                     <h3>主题风格</h3>
                     <div class="theme-grid" id="theme-grid"></div>
+                </div>
+
+                <div class="config-section">
+                    <h3>系统提示词</h3>
+                    <textarea id="system-prompt-input" class="system-prompt-textarea" placeholder="输入默认系统提示词...（留空则使用默认值）"></textarea>
                 </div>
 
                 <div class="config-section">
