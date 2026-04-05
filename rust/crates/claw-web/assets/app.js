@@ -55,23 +55,23 @@ class ClawWebClient {
         this.initElements();
         this.applyTheme(this.currentTheme);
         
-        // 始终初始化事件监听器，确保引导按钮可用
+        // 始终初始化核心功能，确保连接和按钮可用
         this.initEventListeners();
-
-        if (!this.isOnboardingComplete) {
-            this.showOnboarding();
-            return;
-        }
+        this.connect();
+        this.updateModelSelect();
+        this.updateTokenDisplay();
+        this.updateProjectDisplay();
 
         if (!this.currentProjectId || !this.projects.find(p => p.id === this.currentProjectId)) {
             this.currentProjectId = this.createDefaultProject();
         }
 
-        this.connect();
-        this.updateModelSelect();
-        this.updateTokenDisplay();
-        this.updateProjectDisplay();
         this.loadProjectMessages();
+
+        // 仅在首次运行时显示引导窗口
+        if (!this.isOnboardingComplete) {
+            this.showOnboarding();
+        }
     }
 
     loadTheme() {
@@ -167,7 +167,19 @@ class ClawWebClient {
         try { localStorage.setItem('claw_current_project', id); } catch (e) {}
     }
     loadOnboardingState() {
-        try { return localStorage.getItem('claw_onboarding_done') === 'true'; } catch (e) { return false; }
+        try {
+            // 如果已经标记为完成，直接返回 true
+            if (localStorage.getItem('claw_onboarding_done') === 'true') return true;
+            // 如果已有项目数据，说明是老用户，跳过引导
+            const projects = localStorage.getItem('claw_projects');
+            if (projects) {
+                try {
+                    const parsed = JSON.parse(projects);
+                    if (parsed && parsed.length > 0) return true;
+                } catch (e) {}
+            }
+            return false;
+        } catch (e) { return false; }
     }
     completeOnboarding() {
         try { localStorage.setItem('claw_onboarding_done', 'true'); } catch (e) {}
@@ -304,7 +316,6 @@ class ClawWebClient {
         if (this.folderConfirmBtn) this.folderConfirmBtn.addEventListener('click', () => this.confirmFolder());
         if (this.folderModal) this.folderModal.addEventListener('click', (e) => { if (e.target === this.folderModal) this.closeFolderModal(); });
 
-        // Onboarding listeners
         this.onboardingNextBtns.forEach(btn => {
             btn.addEventListener('click', () => {
                 const nextStep = btn.getAttribute('data-next');
@@ -364,10 +375,22 @@ class ClawWebClient {
         this.updateMessageCountDisplay();
 
         const selectedModel = this.modelSelect.value;
+        
+        // 获取当前项目路径
+        const currentProject = this.projects.find(p => p.id === this.currentProjectId);
+        const projectPath = currentProject ? currentProject.path : '';
+
         let provider = null;
         for (const p of this.providers) {
             if (p.models.includes(selectedModel)) {
-                provider = { name: p.name, api_key: p.apiKey, base_url: p.baseUrl, api_format: p.apiFormat, model: selectedModel };
+                provider = { 
+                    name: p.name, 
+                    api_key: p.apiKey, 
+                    base_url: p.baseUrl, 
+                    api_format: p.apiFormat, 
+                    model: selectedModel,
+                    project_path: projectPath
+                };
                 break;
             }
         }

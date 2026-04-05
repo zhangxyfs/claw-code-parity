@@ -12,6 +12,7 @@ pub struct ProviderConfig {
     pub base_url: String,
     pub api_format: String,
     pub model: String,
+    pub project_path: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -219,6 +220,9 @@ fn run_conversation_turn(
     _permission_mode: PermissionMode,
     provider: Option<ProviderConfig>,
 ) -> Result<(), String> {
+    // Extract project_path before moving provider
+    let project_path = provider.as_ref().and_then(|p| p.project_path.clone());
+
     let (api_key, base_url, api_format, model) = match provider {
         Some(p) => {
             if p.api_key.is_empty() {
@@ -237,6 +241,27 @@ fn run_conversation_turn(
         }
     };
 
+    // 构建基础系统提示词
+    let effective_system_prompt = system_prompt.to_vec();
+    let base_prompt = if effective_system_prompt.is_empty() {
+        "You are a helpful coding assistant.".to_string()
+    } else {
+        effective_system_prompt.join("\n\n")
+    };
+
+    // 如果提供了项目路径，读取目录结构并注入到系统提示词中
+    let mut final_prompt = base_prompt;
+    if let Some(ref proj_path) = project_path {
+        if !proj_path.is_empty() {
+            let structure = read_project_structure(proj_path, 3);
+            if !structure.is_empty() {
+                let header = format!("## 项目目录结构\n```\n{}\n```\n", structure);
+                final_prompt = format!("{}\n\n{}", header, final_prompt);
+            }
+        }
+    }
+    let final_prompt_vec = vec![final_prompt];
+
     tracing::info!("[API] 密钥长度: {}, Base URL: {}, 格式: {}, 模型: {}", api_key.len(), base_url, api_format, model);
     tracing::info!("[API] 消息数: {}", messages.len());
 
@@ -252,32 +277,32 @@ fn run_conversation_turn(
             "openai-compatible" | "openai-responses" => {
                 call_openai_compatible(
                     sessions, session_id, &api_key, &base_url, &model,
-                    system_prompt, &messages,
+                    &final_prompt_vec, &messages,
                 ).await
             }
             "anthropic" => {
                 call_anthropic(
                     sessions, session_id, &api_key, &base_url, &model,
-                    system_prompt, &messages,
+                    &final_prompt_vec, &messages,
                 ).await
             }
             "google" => {
                 call_google(
                     sessions, session_id, &api_key, &base_url, &model,
-                    system_prompt, &messages,
+                    &final_prompt_vec, &messages,
                 ).await
             }
             "bedrock" => {
                 call_anthropic(
                     sessions, session_id, &api_key, &base_url, &model,
-                    system_prompt, &messages,
+                    &final_prompt_vec, &messages,
                 ).await
             }
             other => {
                 tracing::warn!("[API] 未知接口格式: {}, 使用 Anthropic 格式", other);
                 call_anthropic(
                     sessions, session_id, &api_key, &base_url, &model,
-                    system_prompt, &messages,
+                    &final_prompt_vec, &messages,
                 ).await
             }
         }
@@ -889,4 +914,52 @@ fn extract_user_friendly_error(error_text: &str, status: reqwest::StatusCode) ->
     }
     let truncated = error_text.chars().take(200).collect::<String>();
     format!("API 返回 {} : {}", status, truncated)
+}
+
+fn read_project_structure(path: &str, max_depth: usize) -> String {
+    use std::fs;
+    use std::path::Path;
+
+    let path = Path::new(path);
+    if !path.exists() || !path.is_dir() {
+        return String::new();
+    }
+
+    let mut result = String::new();
+
+    fn build_tree(path: &Path, prefix: &str, depth: usize, max_depth: usize, result: &mut String) {
+        if depth > max_depth {
+            return;
+        }
+        if let Ok(entries) = fs::read_dir(path) {
+            let mut entries: Vec<_> = entries.filter_map(|e| e.ok()).collect();
+            entries.sort_by_key(|e| e.file_name());
+
+            for (i, entry) in entries.iter().enumerate() {
+                let is_last = i == entries.len() - 1;
+                let connector = if is_last { "└── " } else { "├── " };
+                let file_name = entry.file_name().to_string_lossy().to_string();
+
+                if file_name == ".git" || file_name == "node_modules" || file_name == "target"
+                    || file_name == ".idea" || file_name == ".vscode" || file_name == "dist"
+                    || file_name == "build" || file_name == ".next" || file_name == "venv" {
+                    continue;
+                }
+
+                result.push_str(&format!("{}{}{}\n", prefix, connector, file_name));
+
+                if entry.path().is_dir() {
+                    let extension = if is_last { "    " } else { "│   " };
+                    build_tree(&entry.path(), &format!("{}{}", prefix, extension), depth + 1, max_depth, result);
+                }
+            }
+        }
+    }
+
+    let root_name = path.file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_else(|| "project".to_string());
+    result.push_str(&format!("{}\n", root_name));
+    build_tree(path, "", 0, max_depth, &mut result);
+    result
 }
