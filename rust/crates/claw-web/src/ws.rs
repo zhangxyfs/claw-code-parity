@@ -157,7 +157,6 @@ fn handle_chat_message(
             let system_prompt = system_prompt
                 .filter(|s| !s.is_empty())
                 .unwrap_or_else(|| session.system_prompt.join("\n\n"));
-            let prompt_len = system_prompt.len();
             let system_prompt_vec = vec![system_prompt];
 
             tracing::info!("[WS] 添加用户消息到会话...");
@@ -173,7 +172,7 @@ fn handle_chat_message(
                 "[WS] 开始对话轮次，模型: {}, 消息数: {}, 系统提示长度: {}",
                 model,
                 messages.len(),
-                prompt_len
+                system_prompt_vec[0].len()
             );
 
             run_conversation_turn(
@@ -318,10 +317,9 @@ async fn call_anthropic(
         stream: true,
     };
 
-    let mut stream = client.stream_message(&message_request).await
+    let stream = client.stream_message(&message_request).await
         .map_err(|e| { tracing::error!("[API] 请求失败: {}", e); format!("API 请求失败: {}", e) })?;
 
-    // Wrap in the api::MessageStream enum
     let mut wrapped_stream = api::MessageStream::Anthropic(stream);
     stream_anthropic_events(sessions, session_id, &mut wrapped_stream).await
 }
@@ -336,6 +334,7 @@ async fn call_openai_compatible(
     messages: &[ConversationMessage],
 ) -> Result<(), String> {
     use runtime::ContentBlock;
+    use futures::StreamExt;
 
     tracing::info!("[API] 使用 OpenAI Compatible 格式调用...");
 
@@ -393,110 +392,137 @@ async fn call_openai_compatible(
         "max_tokens": 4096,
     });
 
-    let http_client = reqwest::Client::new();
-    let response = http_client
-        .post(&endpoint)
-        .header("Authorization", format!("Bearer {}", api_key))
-        .header("Content-Type", "application/json")
-        .json(&body)
-        .send()
-        .await
-        .map_err(|e| format!("HTTP 请求失败: {}", e))?;
+    let max_retries = 10u32;
+    let mut attempt = 0u32;
 
-    let status = response.status();
-    if !status.is_success() {
-        let error_text = response.text().await.unwrap_or_default();
-        return Err(format!("API 返回 {} : {}", status, error_text.chars().take(500).collect::<String>()));
-    }
+    loop {
+        attempt += 1;
 
-    let mut stream = response.bytes_stream();
-    use futures::StreamExt;
-    let mut full_text = String::new();
-    let mut buffer = String::new();
-    let mut event_count = 0u32;
+        let http_client = reqwest::Client::new();
+        let response = http_client
+            .post(&endpoint)
+            .header("Authorization", format!("Bearer {}", api_key))
+            .header("Content-Type", "application/json")
+            .json(&body)
+            .send()
+            .await
+            .map_err(|e| format!("HTTP 请求失败: {}", e))?;
 
-    while let Some(chunk_result) = stream.next().await {
-        // Check if stop was requested
-        {
-            let guard = sessions.lock();
-            if let Some(sess) = guard.get(session_id) {
-                if sess.should_stop {
-                    tracing::info!("[API] 请求被用户中止");
-                    return Ok(());
-                }
+        let status = response.status();
+
+        if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+            if attempt < max_retries {
+                let wait_secs = 2u64.pow(attempt.min(6));
+                tracing::warn!(
+                    "[API] 请求被限流 (429)，第 {} 次重试，等待 {} 秒...",
+                    attempt, wait_secs
+                );
+                WebSession::push_response(
+                    sessions, session_id,
+                    WsResponse::Info {
+                        message: format!("请求被限流，正在重试 ({}/{})...", attempt, max_retries),
+                    },
+                );
+                tokio::time::sleep(std::time::Duration::from_secs(wait_secs)).await;
+                continue;
+            } else {
+                return Err(format!("请求被限流，已重试 {} 次，请稍后重试", max_retries));
             }
         }
 
-        let chunk = chunk_result.map_err(|e| format!("读取流失败: {}", e))?;
-        buffer.push_str(&String::from_utf8_lossy(&chunk));
+        if !status.is_success() {
+            let error_text = response.text().await.unwrap_or_default();
+            let user_msg = extract_user_friendly_error(&error_text, status);
+            return Err(user_msg);
+        }
 
-        while let Some(pos) = buffer.find("\n\n") {
-            let event = buffer[..pos].to_string();
-            buffer = buffer[pos + 2..].to_string();
+        let mut stream = response.bytes_stream();
+        let mut full_text = String::new();
+        let mut buffer = String::new();
+        let mut event_count = 0u32;
 
-            for line in event.lines() {
-                if line.starts_with("data: ") {
-                    let data = &line[6..];
-                    if data == "[DONE]" {
-                        tracing::info!("[API] 流结束 [DONE]");
-                        WebSession::push_response(
-                            sessions, session_id,
-                            WsResponse::StreamDone { content: full_text.clone(), usage: None },
-                        );
+        while let Some(chunk_result) = stream.next().await {
+            {
+                let guard = sessions.lock();
+                if let Some(sess) = guard.get(session_id) {
+                    if sess.should_stop {
+                        tracing::info!("[API] 请求被用户中止");
                         return Ok(());
                     }
+                }
+            }
 
-                    event_count += 1;
-                    if let Ok(json) = serde_json::from_str::<serde_json::Value>(data) {
-                        if let Some(choices) = json.get("choices").and_then(|c| c.as_array()) {
-                            for choice in choices {
-                                if let Some(delta) = choice.get("delta") {
-                                    if let Some(content) = delta.get("content").and_then(|c| c.as_str()) {
-                                        if !content.is_empty() {
-                                            full_text.push_str(content);
-                                            WebSession::push_response(
-                                                sessions, session_id,
-                                                WsResponse::StreamDelta { content: content.to_string() },
-                                            );
+            let chunk = chunk_result.map_err(|e| format!("读取流失败: {}", e))?;
+            buffer.push_str(&String::from_utf8_lossy(&chunk));
+
+            while let Some(pos) = buffer.find("\n\n") {
+                let event = buffer[..pos].to_string();
+                buffer = buffer[pos + 2..].to_string();
+
+                for line in event.lines() {
+                    if line.starts_with("data: ") {
+                        let data = &line[6..];
+                        if data == "[DONE]" {
+                            tracing::info!("[API] 流结束 [DONE]");
+                            WebSession::push_response(
+                                sessions, session_id,
+                                WsResponse::StreamDone { content: full_text.clone(), usage: None },
+                            );
+                            return Ok(());
+                        }
+
+                        event_count += 1;
+                        if let Ok(json) = serde_json::from_str::<serde_json::Value>(data) {
+                            if let Some(choices) = json.get("choices").and_then(|c| c.as_array()) {
+                                for choice in choices {
+                                    if let Some(delta) = choice.get("delta") {
+                                        if let Some(content) = delta.get("content").and_then(|c| c.as_str()) {
+                                            if !content.is_empty() {
+                                                full_text.push_str(content);
+                                                WebSession::push_response(
+                                                    sessions, session_id,
+                                                    WsResponse::StreamDelta { content: content.to_string() },
+                                                );
+                                            }
                                         }
                                     }
                                 }
                             }
-                        }
-                        if let Some(usage) = json.get("usage") {
-                            let usage_val = serde_json::json!({
-                                "input_tokens": usage.get("prompt_tokens").and_then(|v| v.as_u64()).unwrap_or(0),
-                                "output_tokens": usage.get("completion_tokens").and_then(|v| v.as_u64()).unwrap_or(0),
-                            });
-                            WebSession::push_response(
-                                sessions, session_id,
-                                WsResponse::StreamDone { content: full_text.clone(), usage: Some(usage_val) },
-                            );
+                            if let Some(usage) = json.get("usage") {
+                                let usage_val = serde_json::json!({
+                                    "input_tokens": usage.get("prompt_tokens").and_then(|v| v.as_u64()).unwrap_or(0),
+                                    "output_tokens": usage.get("completion_tokens").and_then(|v| v.as_u64()).unwrap_or(0),
+                                });
+                                WebSession::push_response(
+                                    sessions, session_id,
+                                    WsResponse::StreamDone { content: full_text.clone(), usage: Some(usage_val) },
+                                );
+                            }
                         }
                     }
                 }
             }
         }
-    }
 
-    tracing::info!("[API] 完成 - 总事件: {}, 文本长度: {}", event_count, full_text.len());
+        tracing::info!("[API] 完成 - 总事件: {}, 文本长度: {}", event_count, full_text.len());
 
-    if !full_text.is_empty() {
-        let mut guard = sessions.lock();
-        if let Some(session) = guard.get_mut(session_id) {
-            session.message_history.push(crate::session::ChatMessage {
-                role: "assistant".to_string(),
-                content: full_text.clone(),
-                timestamp: current_timestamp_ms(),
-            });
+        if !full_text.is_empty() {
+            let mut guard = sessions.lock();
+            if let Some(session) = guard.get_mut(session_id) {
+                session.message_history.push(crate::session::ChatMessage {
+                    role: "assistant".to_string(),
+                    content: full_text.clone(),
+                    timestamp: current_timestamp_ms(),
+                });
+            }
         }
-    }
 
-    WebSession::push_response(
-        sessions, session_id,
-        WsResponse::StreamDone { content: full_text, usage: None },
-    );
-    Ok(())
+        WebSession::push_response(
+            sessions, session_id,
+            WsResponse::StreamDone { content: full_text, usage: None },
+        );
+        return Ok(());
+    }
 }
 
 async fn call_google(
@@ -509,6 +535,7 @@ async fn call_google(
     messages: &[ConversationMessage],
 ) -> Result<(), String> {
     use runtime::ContentBlock;
+    use futures::StreamExt;
 
     tracing::info!("[API] 使用 Google Gemini 格式调用...");
 
@@ -560,17 +587,15 @@ async fn call_google(
     let status = response.status();
     if !status.is_success() {
         let error_text = response.text().await.unwrap_or_default();
-        return Err(format!("API 返回 {} : {}", status, error_text.chars().take(500).collect::<String>()));
+        return Err(format!("API 返回 {} : {}", status, error_text.chars().take(200).collect::<String>()));
     }
 
     let mut stream = response.bytes_stream();
-    use futures::StreamExt;
     let mut full_text = String::new();
     let mut buffer = String::new();
     let mut event_count = 0u32;
 
     while let Some(chunk_result) = stream.next().await {
-        // Check if stop was requested
         {
             let guard = sessions.lock();
             if let Some(sess) = guard.get(session_id) {
@@ -654,7 +679,6 @@ async fn stream_anthropic_events(
     let mut event_count = 0u32;
 
     loop {
-        // Check if stop was requested
         {
             let guard = sessions.lock();
             if let Some(sess) = guard.get(session_id) {
@@ -693,7 +717,7 @@ async fn stream_anthropic_events(
                         _ => {}
                     },
                     StreamEvent::ContentBlockStop(_) => {
-                        if let Some((id, name, input)) = pending_tool.take() {
+                        if let Some((_id, name, input)) = pending_tool.take() {
                             WebSession::push_response(sessions, session_id, WsResponse::Message {
                                 role: "tool_use".to_string(),
                                 content: format!("调用工具: {} ({})", name, input),
@@ -778,16 +802,16 @@ fn convert_messages(messages: &[ConversationMessage]) -> Vec<api::InputMessage> 
         .collect()
 }
 
-fn handle_new_session(sessions: &SessionStore, _session_id: &str) {
-    WebSession::push_response(sessions, "", WsResponse::Info { message: "新会话功能：请刷新页面创建新会话".to_string() });
-}
-
 fn handle_stop(sessions: &SessionStore, session_id: &str) {
     let mut guard = sessions.lock();
     if let Some(session) = guard.get_mut(session_id) {
         session.should_stop = true;
         WebSession::push_response(sessions, session_id, WsResponse::Info { message: "请求已中止".to_string() });
     }
+}
+
+fn handle_new_session(sessions: &SessionStore, _session_id: &str) {
+    WebSession::push_response(sessions, "", WsResponse::Info { message: "新会话功能：请刷新页面创建新会话".to_string() });
 }
 
 fn handle_get_status(sessions: &SessionStore, session_id: &str) {
@@ -847,4 +871,22 @@ fn handle_clear_session(sessions: &SessionStore, session_id: &str) {
 
 fn current_timestamp_ms() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis() as u64
+}
+
+fn extract_user_friendly_error(error_text: &str, status: reqwest::StatusCode) -> String {
+    if let Ok(json) = serde_json::from_str::<serde_json::Value>(error_text) {
+        if let Some(msg) = json.get("error").and_then(|e| e.get("message")).and_then(|m| m.as_str()) {
+            let clean_msg = if msg.len() > 200 {
+                format!("{}...", &msg[..200])
+            } else {
+                msg.to_string()
+            };
+            return format!("API 返回 {} : {}", status, clean_msg);
+        }
+        if let Some(msg) = json.get("message").and_then(|m| m.as_str()) {
+            return format!("API 返回 {} : {}", status, msg);
+        }
+    }
+    let truncated = error_text.chars().take(200).collect::<String>();
+    format!("API 返回 {} : {}", status, truncated)
 }
