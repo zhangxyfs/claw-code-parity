@@ -54,8 +54,6 @@ class ClawWebClient {
 
         this.initElements();
         this.applyTheme(this.currentTheme);
-        
-        // 始终初始化核心功能，确保连接和按钮可用
         this.initEventListeners();
         this.connect();
         this.updateModelSelect();
@@ -68,7 +66,6 @@ class ClawWebClient {
 
         this.loadProjectMessages();
 
-        // 仅在首次运行时显示引导窗口
         if (!this.isOnboardingComplete) {
             this.showOnboarding();
         }
@@ -168,9 +165,7 @@ class ClawWebClient {
     }
     loadOnboardingState() {
         try {
-            // 如果已经标记为完成，直接返回 true
             if (localStorage.getItem('claw_onboarding_done') === 'true') return true;
-            // 如果已有项目数据，说明是老用户，跳过引导
             const projects = localStorage.getItem('claw_projects');
             if (projects) {
                 try {
@@ -365,18 +360,8 @@ class ClawWebClient {
     sendMessage() {
         const content = this.chatInput.value.trim();
         if (!content || this.isProcessing) return;
-        this.isProcessing = true;
-        this.sendBtn.disabled = false;
-        this.sendBtn.classList.add('btn-stop');
-        document.getElementById('icon-send').style.display = 'none';
-        document.getElementById('icon-stop').style.display = 'block';
-        this.addMessage('user', content);
-        this.currentMessageCount++;
-        this.updateMessageCountDisplay();
-
-        const selectedModel = this.modelSelect.value;
         
-        // 获取当前项目路径
+        const selectedModel = this.modelSelect.value;
         const currentProject = this.projects.find(p => p.id === this.currentProjectId);
         const projectPath = currentProject ? currentProject.path : '';
 
@@ -395,6 +380,19 @@ class ClawWebClient {
             }
         }
 
+        const now = new Date();
+        const timeStr = now.toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+
+        this.isProcessing = true;
+        this.sendBtn.disabled = false;
+        this.sendBtn.classList.add('btn-stop');
+        document.getElementById('icon-send').style.display = 'none';
+        document.getElementById('icon-stop').style.display = 'block';
+        
+        this.addMessage('user', content, selectedModel, timeStr);
+        this.currentMessageCount++;
+        this.updateMessageCountDisplay();
+
         const systemPrompt = this.loadSystemPrompt();
         this.send({ type: 'chat_message', content: content, provider: provider, system_prompt: systemPrompt || null });
         this.chatInput.value = '';
@@ -411,7 +409,26 @@ class ClawWebClient {
         document.getElementById('icon-send').style.display = 'block';
         document.getElementById('icon-stop').style.display = 'none';
         this.removeTypingIndicator();
+        
+        // 标记最后一条用户消息为已停止
+        this.finalizeLastUserMessage('stopped');
         this.showToast('请求已中止', 'warning');
+    }
+
+    finalizeLastUserMessage(status = 'completed') {
+        const userMessages = this.chatMessages.querySelectorAll('.message.user');
+        if (userMessages.length > 0) {
+            const lastUserMsg = userMessages[userMessages.length - 1];
+            const meta = lastUserMsg.querySelector('.message-meta');
+            if (meta) {
+                meta.classList.add('visible');
+                const statusBadge = meta.querySelector('.msg-status');
+                if (statusBadge) {
+                    statusBadge.textContent = status === 'stopped' ? '已中止' : '已完成';
+                    statusBadge.className = `msg-status ${status === 'stopped' ? 'status-stopped' : 'status-completed'}`;
+                }
+            }
+        }
     }
 
     handleMessage(data) {
@@ -436,6 +453,9 @@ class ClawWebClient {
                 this.sendBtn.classList.remove('btn-stop');
                 document.getElementById('icon-send').style.display = 'block';
                 document.getElementById('icon-stop').style.display = 'none';
+                
+                this.finalizeLastUserMessage('completed');
+                
                 if (data.usage) {
                     const inputTokens = data.usage.input_tokens || 0;
                     const outputTokens = data.usage.output_tokens || 0;
@@ -452,6 +472,7 @@ class ClawWebClient {
                 document.getElementById('icon-send').style.display = 'block';
                 document.getElementById('icon-stop').style.display = 'none';
                 this.removeTypingIndicator();
+                this.finalizeLastUserMessage('error');
                 this.addMessage('assistant', `错误: ${data.error}`);
                 this.showToast(data.error, 'error');
                 break;
@@ -486,18 +507,60 @@ class ClawWebClient {
         setTimeout(() => { if (t.parentNode) t.parentNode.removeChild(t); }, 3000);
     }
 
-    addMessage(role, content) {
+    addMessage(role, content, model = '', time = '') {
         const div = document.createElement('div');
         div.className = `message ${role}`;
+        
         const av = document.createElement('div');
         av.className = 'message-avatar';
         av.textContent = role === 'user' ? '👤' : role === 'tool_use' ? '🔧' : '🦞';
-        const ct = document.createElement('div');
-        ct.className = 'message-content';
-        ct.innerHTML = this.formatMessage(content);
-        div.appendChild(av); div.appendChild(ct);
+        
+        const contentDiv = document.createElement('div');
+        contentDiv.className = 'message-content';
+        contentDiv.innerHTML = this.formatMessage(content);
+        
+        div.appendChild(av);
+        div.appendChild(contentDiv);
+        
+        // 用户消息添加元数据
+        if (role === 'user' && model && time) {
+            const meta = document.createElement('div');
+            meta.className = 'message-meta';
+            meta.innerHTML = `
+                <span class="msg-model">${model}</span>
+                <span class="msg-time">${time}</span>
+                <span class="msg-status status-pending">处理中...</span>
+                <button class="btn-reset-node" title="重置到此节点">
+                    <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                        <path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/>
+                        <path d="M3 3v5h5"/>
+                    </svg>
+                    重置到此
+                </button>
+            `;
+            const resetBtn = meta.querySelector('.btn-reset-node');
+            resetBtn.addEventListener('click', () => this.resetToNode(div));
+            div.appendChild(meta);
+        }
+        
         this.chatMessages.appendChild(div);
         this.scrollToBottom();
+    }
+
+    resetToNode(messageEl) {
+        if (!confirm('确定要重置到此节点吗？此节点之后的所有消息将被删除。')) return;
+        
+        let nextEl = messageEl.nextElementSibling;
+        while (nextEl) {
+            const toRemove = nextEl;
+            nextEl = nextEl.nextElementSibling;
+            toRemove.remove();
+        }
+        
+        this.saveCurrentProjectMessages();
+        this.currentMessageCount = this.chatMessages.querySelectorAll('.message').length;
+        this.updateMessageCountDisplay();
+        this.showToast('已重置到此节点', 'success');
     }
 
     appendToAssistantMessage(content) {
@@ -662,7 +725,6 @@ class ClawWebClient {
         }
     }
 
-    // Project Management
     updateProjectDisplay() {
         const project = this.projects.find(p => p.id === this.currentProjectId);
         if (this.projectNameEl) {
@@ -922,7 +984,6 @@ class ClawWebClient {
         });
     }
 
-    // Onboarding
     showOnboarding() {
         this.onboardingModal.classList.add('active');
         this.showOnboardingStep(1);
