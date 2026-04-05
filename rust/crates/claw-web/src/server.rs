@@ -2,21 +2,27 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use axum::{
+    body::Body,
     extract::{
         ws::{Message, WebSocket, WebSocketUpgrade},
         State,
     },
-    response::IntoResponse,
+    http::{header, StatusCode},
+    response::{IntoResponse, Response},
     routing::get,
     Router,
 };
 use futures::{SinkExt, StreamExt};
 use parking_lot::Mutex;
-use tower_http::services::ServeDir;
+use rust_embed::Embed;
 use uuid::Uuid;
 
 use crate::session::WebSession;
 use crate::ws::{handle_ws_message, WsRequest, WsResponse};
+
+#[derive(Embed)]
+#[folder = "assets/"]
+struct Asset;
 
 pub type SessionStore = Arc<Mutex<HashMap<String, WebSession>>>;
 
@@ -33,13 +39,53 @@ pub fn create_app() -> Router {
     Router::new()
         .route("/ws", get(ws_handler))
         .route("/health", get(health_check))
-        .nest_service("/", ServeDir::new(asset_dir()))
+        .route("/", get(serve_index))
+        .route("/index.html", get(serve_index))
+        .route("/style.css", get(serve_css))
+        .route("/app.js", get(serve_js))
         .with_state(state)
 }
 
-fn asset_dir() -> std::path::PathBuf {
-    let manifest_dir = env!("CARGO_MANIFEST_DIR");
-    std::path::PathBuf::from(manifest_dir).join("assets")
+async fn serve_index() -> impl IntoResponse {
+    match Asset::get("index.html") {
+        Some(content) => Response::builder()
+            .status(StatusCode::OK)
+            .header(header::CONTENT_TYPE, "text/html; charset=utf-8")
+            .body(Body::from(content.data.into_owned()))
+            .unwrap(),
+        None => Response::builder()
+            .status(StatusCode::NOT_FOUND)
+            .body(Body::from("index.html not found"))
+            .unwrap(),
+    }
+}
+
+async fn serve_css() -> impl IntoResponse {
+    match Asset::get("style.css") {
+        Some(content) => Response::builder()
+            .status(StatusCode::OK)
+            .header(header::CONTENT_TYPE, "text/css")
+            .body(Body::from(content.data.into_owned()))
+            .unwrap(),
+        None => Response::builder()
+            .status(StatusCode::NOT_FOUND)
+            .body(Body::from("style.css not found"))
+            .unwrap(),
+    }
+}
+
+async fn serve_js() -> impl IntoResponse {
+    match Asset::get("app.js") {
+        Some(content) => Response::builder()
+            .status(StatusCode::OK)
+            .header(header::CONTENT_TYPE, "application/javascript")
+            .body(Body::from(content.data.into_owned()))
+            .unwrap(),
+        None => Response::builder()
+            .status(StatusCode::NOT_FOUND)
+            .body(Body::from("app.js not found"))
+            .unwrap(),
+    }
 }
 
 async fn health_check() -> impl IntoResponse {

@@ -15,6 +15,14 @@
                 <h1>🦞 Claw Web</h1>
             </div>
             <div class="sidebar-content">
+                <div class="project-selector">
+                    <button id="project-btn" class="btn btn-project">
+                        <span class="project-icon">📁</span>
+                        <span id="project-name" class="project-name">默认项目</span>
+                        <span class="project-arrow">▼</span>
+                    </button>
+                </div>
+
                 <div class="session-info">
                     <h3>会话信息</h3>
                     <div id="session-id" class="info-item">
@@ -72,16 +80,148 @@
 
             <div class="chat-input-area">
                 <textarea id="chat-input" placeholder="输入消息... (Shift+Enter 换行，Enter 发送)" rows="1"></textarea>
-                <button id="send-btn" class="btn btn-primary">
-                    <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                <button id="send-btn" class="btn btn-primary btn-send">
+                    <svg id="icon-send" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
                         <line x1="22" y1="2" x2="11" y2="13"></line>
                         <polygon points="22 2 15 22 11 13 2 9 22 2"></polygon>
+                    </svg>
+                    <svg id="icon-stop" width="20" height="20" viewBox="0 0 24 24" fill="currentColor" stroke="none" style="display: none;">
+                        <rect x="6" y="6" width="12" height="12" rx="2"></rect>
                     </svg>
                 </button>
             </div>
         </main>
     </div>
 
+    <!-- 首次运行引导窗口 -->
+    <div id="onboarding-modal" class="modal-overlay modal-onboarding">
+        <div class="modal-content modal-onboarding-content">
+            <!-- 步骤 1: 欢迎 -->
+            <div class="onboarding-step" data-step="1">
+                <div class="onboarding-bg">
+                    <div class="onboarding-glow"></div>
+                </div>
+                <div class="onboarding-content">
+                    <div class="onboarding-logo">
+                        <span class="logo-icon">🦞</span>
+                        <h1>Claw Web</h1>
+                    </div>
+                    <div class="onboarding-body">
+                        <h2 class="onboarding-title">欢迎使用 AI 编程助手</h2>
+                        <p class="onboarding-desc">强大的代码理解、生成和审查能力，让您的开发效率倍增。</p>
+                        <div class="onboarding-features">
+                            <div class="feature-item">
+                                <span class="feature-icon">💬</span>
+                                <span class="feature-text">智能对话，理解上下文</span>
+                            </div>
+                            <div class="feature-item">
+                                <span class="feature-icon">🔧</span>
+                                <span class="feature-text">工具调用，执行复杂任务</span>
+                            </div>
+                            <div class="feature-item">
+                                <span class="feature-icon">📁</span>
+                                <span class="feature-text">项目管理，独立工作空间</span>
+                            </div>
+                        </div>
+                    </div>
+                    <div class="onboarding-footer">
+                        <div class="onboarding-steps-indicator">
+                            <span class="step-dot active"></span>
+                            <span class="step-dot"></span>
+                        </div>
+                        <button class="btn btn-onboarding-next" data-next="2">
+                            开始使用
+                            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                                <path d="M5 12h14M12 5l7 7-7 7"/>
+                            </svg>
+                        </button>
+                    </div>
+                </div>
+            </div>
+
+            <!-- 步骤 2: 选择文件夹 -->
+            <div class="onboarding-step" data-step="2" style="display: none;">
+                <div class="onboarding-bg">
+                    <div class="onboarding-glow"></div>
+                </div>
+                <div class="onboarding-content">
+                    <div class="onboarding-logo">
+                        <span class="logo-icon">📂</span>
+                        <h1>选择项目</h1>
+                    </div>
+                    <div class="onboarding-body">
+                        <h2 class="onboarding-title">选择您的工作目录</h2>
+                        <p class="onboarding-desc">所有操作将绑定到该项目文件夹，包括文件读写和代码分析。</p>
+                        <div class="folder-select-card">
+                            <div class="folder-path-row">
+                                <input type="text" id="onboarding-folder-path" placeholder="选择或输入项目文件夹路径" readonly>
+                                <button id="onboarding-browse-btn" class="btn btn-browse-folder">
+                                    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                                        <path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/>
+                                    </svg>
+                                    浏览
+                                </button>
+                            </div>
+                            <div id="onboarding-folder-name" class="folder-name-display"></div>
+                        </div>
+                    </div>
+                    <div class="onboarding-footer">
+                        <div class="onboarding-steps-indicator">
+                            <span class="step-dot"></span>
+                            <span class="step-dot active"></span>
+                        </div>
+                        <div class="onboarding-actions">
+                            <button class="btn btn-onboarding-prev" data-prev="1">上一步</button>
+                            <button class="btn btn-onboarding-finish">完成设置</button>
+                        </div>
+                    </div>
+                </div>
+            </div>
+        </div>
+    </div>
+
+    <!-- 项目选择模态窗口 -->
+    <div id="project-modal" class="modal-overlay">
+        <div class="modal-content modal-project">
+            <div class="modal-header">
+                <h2>📁 项目选择</h2>
+                <button id="project-modal-close-btn" class="modal-close-btn">&times;</button>
+            </div>
+            <div class="modal-body">
+                <button id="select-folder-btn" class="btn btn-new-project">📂 选择项目文件夹</button>
+                <div class="project-history-header">
+                    <h3>历史项目</h3>
+                </div>
+                <div id="project-list" class="project-list"></div>
+            </div>
+        </div>
+    </div>
+
+    <!-- 选择文件夹模态窗口 -->
+    <div id="folder-modal" class="modal-overlay">
+        <div class="modal-content modal-small">
+            <div class="modal-header">
+                <h2>📂 选择项目文件夹</h2>
+                <button id="folder-modal-close-btn" class="modal-close-btn">&times;</button>
+            </div>
+            <div class="modal-body">
+                <div class="folder-select-form">
+                    <p class="folder-hint">选择或输入项目文件夹路径，系统将使用该路径作为工作目录</p>
+                    <div class="folder-path-row">
+                        <input type="text" id="folder-path-input" placeholder="例如: D:\projects\my-app" readonly>
+                        <button id="browse-folder-btn" class="btn btn-small btn-browse">浏览</button>
+                    </div>
+                    <div id="folder-name-display" class="folder-name-display"></div>
+                </div>
+            </div>
+            <div class="modal-footer">
+                <button id="folder-cancel-btn" class="btn btn-secondary">取消</button>
+                <button id="folder-confirm-btn" class="btn btn-primary">确定</button>
+            </div>
+        </div>
+    </div>
+
+    <!-- 配置管理模态窗口 -->
     <div id="config-modal" class="modal-overlay">
         <div class="modal-content">
             <div class="modal-header">

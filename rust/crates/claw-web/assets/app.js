@@ -47,18 +47,31 @@ class ClawWebClient {
         this.savedModel = this.loadSavedModel();
         this.totalTokens = this.loadTotalTokens();
         this.currentMessageCount = 0;
+        this.projects = this.loadProjects();
+        this.currentProjectId = this.loadCurrentProjectId();
+        this.messageHistory = {};
+        this.isOnboardingComplete = this.loadOnboardingState();
 
         this.initElements();
-        if (!this.chatInput || !this.modelSelect || !this.configBtn) {
-            console.error('ClawWeb: Missing critical DOM elements');
+        this.applyTheme(this.currentTheme);
+        
+        // 始终初始化事件监听器，确保引导按钮可用
+        this.initEventListeners();
+
+        if (!this.isOnboardingComplete) {
+            this.showOnboarding();
             return;
         }
 
-        this.applyTheme(this.currentTheme);
-        this.initEventListeners();
+        if (!this.currentProjectId || !this.projects.find(p => p.id === this.currentProjectId)) {
+            this.currentProjectId = this.createDefaultProject();
+        }
+
         this.connect();
         this.updateModelSelect();
         this.updateTokenDisplay();
+        this.updateProjectDisplay();
+        this.loadProjectMessages();
     }
 
     loadTheme() {
@@ -125,10 +138,54 @@ class ClawWebClient {
     }
 
     loadSystemPrompt() {
-        try { return localStorage.getItem('claw_system_prompt') || ''; } catch (e) { return ''; }
+        try {
+            const key = `claw_system_prompt_${this.currentProjectId}`;
+            return localStorage.getItem(key) || '';
+        } catch (e) { return ''; }
     }
     saveSystemPrompt(prompt) {
-        try { localStorage.setItem('claw_system_prompt', prompt); } catch (e) {}
+        try {
+            const key = `claw_system_prompt_${this.currentProjectId}`;
+            localStorage.setItem(key, prompt);
+        } catch (e) {}
+    }
+
+    loadProjects() {
+        try {
+            const saved = localStorage.getItem('claw_projects');
+            if (saved) return JSON.parse(saved);
+        } catch (e) { console.error('Load projects failed:', e); }
+        return [];
+    }
+    saveProjects() {
+        try { localStorage.setItem('claw_projects', JSON.stringify(this.projects)); } catch (e) {}
+    }
+    loadCurrentProjectId() {
+        try { return localStorage.getItem('claw_current_project') || ''; } catch (e) { return ''; }
+    }
+    saveCurrentProjectId(id) {
+        try { localStorage.setItem('claw_current_project', id); } catch (e) {}
+    }
+    loadOnboardingState() {
+        try { return localStorage.getItem('claw_onboarding_done') === 'true'; } catch (e) { return false; }
+    }
+    completeOnboarding() {
+        try { localStorage.setItem('claw_onboarding_done', 'true'); } catch (e) {}
+        this.isOnboardingComplete = true;
+    }
+    createDefaultProject() {
+        const id = 'default';
+        const project = {
+            id: id,
+            name: '默认项目',
+            createdAt: Date.now(),
+            updatedAt: Date.now()
+        };
+        if (!this.projects.find(p => p.id === id)) {
+            this.projects.unshift(project);
+            this.saveProjects();
+        }
+        return id;
     }
 
     initElements() {
@@ -144,6 +201,8 @@ class ClawWebClient {
         this.sessionIdValue = document.querySelector('#session-id .value');
         this.messageCountValue = document.querySelector('#message-count .value');
         this.tokenCountValue = document.querySelector('#token-count .value');
+        this.projectBtn = document.getElementById('project-btn');
+        this.projectNameEl = document.getElementById('project-name');
         this.configModal = document.getElementById('config-modal');
         this.modalCloseBtn = document.getElementById('modal-close-btn');
         this.modalCancelBtn = document.getElementById('modal-cancel-btn');
@@ -151,36 +210,81 @@ class ClawWebClient {
         this.providerList = document.getElementById('provider-list');
         this.addProviderBtn = document.getElementById('add-provider-btn');
         this.themeGrid = document.getElementById('theme-grid');
+        this.projectModal = document.getElementById('project-modal');
+        this.projectModalCloseBtn = document.getElementById('project-modal-close-btn');
+        this.projectListEl = document.getElementById('project-list');
+        this.selectFolderBtn = document.getElementById('select-folder-btn');
+        this.folderModal = document.getElementById('folder-modal');
+        this.folderModalCloseBtn = document.getElementById('folder-modal-close-btn');
+        this.folderPathInput = document.getElementById('folder-path-input');
+        this.browseFolderBtn = document.getElementById('browse-folder-btn');
+        this.folderNameDisplay = document.getElementById('folder-name-display');
+        this.folderCancelBtn = document.getElementById('folder-cancel-btn');
+        this.folderConfirmBtn = document.getElementById('folder-confirm-btn');
+        this.onboardingModal = document.getElementById('onboarding-modal');
+        this.onboardingFolderPathInput = document.getElementById('onboarding-folder-path');
+        this.onboardingBrowseBtn = document.getElementById('onboarding-browse-btn');
+        this.onboardingFolderName = document.getElementById('onboarding-folder-name');
+        this.onboardingNextBtns = document.querySelectorAll('.btn-onboarding-next');
+        this.onboardingPrevBtns = document.querySelectorAll('.btn-onboarding-prev');
+        this.onboardingFinishBtn = document.querySelector('.btn-onboarding-finish');
     }
 
     initEventListeners() {
-        this.sendBtn.addEventListener('click', () => this.sendMessage());
-        this.chatInput.addEventListener('keydown', (e) => {
-            if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); e.stopPropagation(); this.sendMessage(); }
-        });
-        this.chatInput.addEventListener('input', () => this.autoResizeInput());
-        this.modelSelect.addEventListener('change', () => {
-            this.saveModel(this.modelSelect.value);
-            this.send({ type: 'set_model', model: this.modelSelect.value });
-        });
-        this.permissionSelect.addEventListener('change', () => {
-            this.send({ type: 'set_permission_mode', mode: this.permissionSelect.value });
-        });
-        this.clearSessionBtn.addEventListener('click', () => {
-            if (confirm('确定要清空当前会话吗？')) {
-                this.resetTokens();
-                this.send({ type: 'clear_session' });
+        if (this.sendBtn) {
+            this.sendBtn.addEventListener('click', () => {
+                if (this.isProcessing) {
+                    this.stopMessage();
+                } else {
+                    this.sendMessage();
+                }
+            });
+        }
+        if (this.chatInput) {
+            this.chatInput.addEventListener('keydown', (e) => {
+                if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); e.stopPropagation(); this.sendMessage(); }
+            });
+            this.chatInput.addEventListener('input', () => this.autoResizeInput());
+        }
+        if (this.modelSelect) {
+            this.modelSelect.addEventListener('change', () => {
+                this.saveModel(this.modelSelect.value);
+                this.send({ type: 'set_model', model: this.modelSelect.value });
+            });
+        }
+        if (this.permissionSelect) {
+            this.permissionSelect.addEventListener('change', () => {
+                this.send({ type: 'set_permission_mode', mode: this.permissionSelect.value });
+            });
+        }
+        if (this.clearSessionBtn) {
+            this.clearSessionBtn.addEventListener('click', () => {
+                if (confirm('确定要清空当前会话吗？')) {
+                    this.resetTokens();
+                    this.saveProjectMessages([]);
+                    this.currentMessageCount = 0;
+                    this.updateMessageCountDisplay();
+                    this.send({ type: 'clear_session' });
+                }
+            });
+        }
+        if (this.configBtn) {
+            this.configBtn.addEventListener('click', () => this.openConfigModal());
+        }
+        if (this.modalCloseBtn) this.modalCloseBtn.addEventListener('click', () => this.closeConfigModal());
+        if (this.modalCancelBtn) this.modalCancelBtn.addEventListener('click', () => this.closeConfigModal());
+        if (this.modalSaveBtn) this.modalSaveBtn.addEventListener('click', () => this.saveConfig());
+        if (this.addProviderBtn) this.addProviderBtn.addEventListener('click', () => this.addProvider());
+        if (this.configModal) this.configModal.addEventListener('click', (e) => { if (e.target === this.configModal) this.closeConfigModal(); });
+        
+        document.addEventListener('keydown', (e) => {
+            if (e.key === 'Escape') {
+                if (this.configModal && this.configModal.classList.contains('active')) this.closeConfigModal();
+                if (this.projectModal && this.projectModal.classList.contains('active')) this.closeProjectModal();
+                if (this.folderModal && this.folderModal.classList.contains('active')) this.closeFolderModal();
             }
         });
-        this.configBtn.addEventListener('click', () => this.openConfigModal());
-        this.modalCloseBtn.addEventListener('click', () => this.closeConfigModal());
-        this.modalCancelBtn.addEventListener('click', () => this.closeConfigModal());
-        this.modalSaveBtn.addEventListener('click', () => this.saveConfig());
-        this.addProviderBtn.addEventListener('click', () => this.addProvider());
-        this.configModal.addEventListener('click', (e) => { if (e.target === this.configModal) this.closeConfigModal(); });
-        document.addEventListener('keydown', (e) => {
-            if (e.key === 'Escape' && this.configModal.classList.contains('active')) this.closeConfigModal();
-        });
+        
         document.querySelectorAll('.suggestion-btn').forEach(btn => {
             btn.addEventListener('click', () => {
                 this.chatInput.value = btn.getAttribute('data-text');
@@ -188,6 +292,33 @@ class ClawWebClient {
                 this.sendMessage();
             });
         });
+
+        if (this.projectBtn) this.projectBtn.addEventListener('click', () => this.openProjectModal());
+        if (this.projectModalCloseBtn) this.projectModalCloseBtn.addEventListener('click', () => this.closeProjectModal());
+        if (this.projectModal) this.projectModal.addEventListener('click', (e) => { if (e.target === this.projectModal) this.closeProjectModal(); });
+        
+        if (this.selectFolderBtn) this.selectFolderBtn.addEventListener('click', () => this.openFolderModal());
+        if (this.folderModalCloseBtn) this.folderModalCloseBtn.addEventListener('click', () => this.closeFolderModal());
+        if (this.folderCancelBtn) this.folderCancelBtn.addEventListener('click', () => this.closeFolderModal());
+        if (this.browseFolderBtn) this.browseFolderBtn.addEventListener('click', () => this.browseFolder());
+        if (this.folderConfirmBtn) this.folderConfirmBtn.addEventListener('click', () => this.confirmFolder());
+        if (this.folderModal) this.folderModal.addEventListener('click', (e) => { if (e.target === this.folderModal) this.closeFolderModal(); });
+
+        // Onboarding listeners
+        this.onboardingNextBtns.forEach(btn => {
+            btn.addEventListener('click', () => {
+                const nextStep = btn.getAttribute('data-next');
+                this.showOnboardingStep(nextStep);
+            });
+        });
+        this.onboardingPrevBtns.forEach(btn => {
+            btn.addEventListener('click', () => {
+                const prevStep = btn.getAttribute('data-prev');
+                this.showOnboardingStep(prevStep);
+            });
+        });
+        if (this.onboardingBrowseBtn) this.onboardingBrowseBtn.addEventListener('click', () => this.browseOnboardingFolder());
+        if (this.onboardingFinishBtn) this.onboardingFinishBtn.addEventListener('click', () => this.finishOnboarding());
     }
 
     connect() {
@@ -224,7 +355,10 @@ class ClawWebClient {
         const content = this.chatInput.value.trim();
         if (!content || this.isProcessing) return;
         this.isProcessing = true;
-        this.sendBtn.disabled = true;
+        this.sendBtn.disabled = false;
+        this.sendBtn.classList.add('btn-stop');
+        document.getElementById('icon-send').style.display = 'none';
+        document.getElementById('icon-stop').style.display = 'block';
         this.addMessage('user', content);
         this.currentMessageCount++;
         this.updateMessageCountDisplay();
@@ -239,11 +373,22 @@ class ClawWebClient {
         }
 
         const systemPrompt = this.loadSystemPrompt();
-
         this.send({ type: 'chat_message', content: content, provider: provider, system_prompt: systemPrompt || null });
         this.chatInput.value = '';
         this.autoResizeInput();
         this.showTypingIndicator();
+    }
+
+    stopMessage() {
+        if (!this.isProcessing) return;
+        this.send({ type: 'stop' });
+        this.isProcessing = false;
+        this.sendBtn.disabled = false;
+        this.sendBtn.classList.remove('btn-stop');
+        document.getElementById('icon-send').style.display = 'block';
+        document.getElementById('icon-stop').style.display = 'none';
+        this.removeTypingIndicator();
+        this.showToast('请求已中止', 'warning');
     }
 
     handleMessage(data) {
@@ -265,6 +410,9 @@ class ClawWebClient {
             case 'stream_done':
                 this.isProcessing = false;
                 this.sendBtn.disabled = false;
+                this.sendBtn.classList.remove('btn-stop');
+                document.getElementById('icon-send').style.display = 'block';
+                document.getElementById('icon-stop').style.display = 'none';
                 if (data.usage) {
                     const inputTokens = data.usage.input_tokens || 0;
                     const outputTokens = data.usage.output_tokens || 0;
@@ -272,10 +420,14 @@ class ClawWebClient {
                     this.addTokens(total);
                     this.showToast(`完成 - 消耗 ${total.toLocaleString()} tokens`, 'info');
                 }
+                this.saveCurrentProjectMessages();
                 break;
             case 'stream_error':
                 this.isProcessing = false;
                 this.sendBtn.disabled = false;
+                this.sendBtn.classList.remove('btn-stop');
+                document.getElementById('icon-send').style.display = 'block';
+                document.getElementById('icon-stop').style.display = 'none';
                 this.removeTypingIndicator();
                 this.addMessage('assistant', `错误: ${data.error}`);
                 this.showToast(data.error, 'error');
@@ -383,12 +535,8 @@ class ClawWebClient {
     }
 
     renderSystemPrompt() {
-        const section = document.getElementById('system-prompt-section');
-        if (!section) return;
         const textarea = document.getElementById('system-prompt-input');
-        if (textarea) {
-            textarea.value = this.loadSystemPrompt();
-        }
+        if (textarea) textarea.value = this.loadSystemPrompt();
     }
 
     renderProviderList() {
@@ -467,10 +615,8 @@ class ClawWebClient {
         this.providers.forEach(p => { p.models = p.models.filter(m => m.trim() !== ''); });
         this.saveProviders();
         this.saveTheme(this.currentTheme);
-
         const sysPrompt = document.getElementById('system-prompt-input');
         if (sysPrompt) this.saveSystemPrompt(sysPrompt.value);
-
         this.updateModelSelect();
         this.closeConfigModal();
         this.showToast('配置已保存', 'success');
@@ -491,6 +637,332 @@ class ClawWebClient {
         if (this.savedModel && this.modelSelect.querySelector(`option[value="${this.savedModel}"]`)) {
             this.modelSelect.value = this.savedModel;
         }
+    }
+
+    // Project Management
+    updateProjectDisplay() {
+        const project = this.projects.find(p => p.id === this.currentProjectId);
+        if (this.projectNameEl) {
+            this.projectNameEl.textContent = project ? project.name : '默认项目';
+        }
+    }
+
+    openProjectModal() {
+        this.renderProjectList();
+        this.projectModal.classList.add('active');
+    }
+
+    closeProjectModal() {
+        this.projectModal.classList.remove('active');
+    }
+
+    renderProjectList() {
+        this.projectListEl.innerHTML = '';
+        const sorted = [...this.projects].sort((a, b) => b.updatedAt - a.updatedAt);
+        sorted.forEach(project => {
+            const item = document.createElement('div');
+            item.className = `project-item${project.id === this.currentProjectId ? ' active' : ''}`;
+
+            const icon = document.createElement('span');
+            icon.className = 'project-item-icon';
+            icon.textContent = '📁';
+
+            const info = document.createElement('div');
+            info.className = 'project-item-info';
+
+            const name = document.createElement('div');
+            name.className = 'project-item-name';
+            name.textContent = project.name;
+
+            const time = document.createElement('div');
+            time.className = 'project-item-time';
+            time.textContent = this.formatTime(project.updatedAt);
+
+            info.appendChild(name);
+            info.appendChild(time);
+
+            if (project.path) {
+                const path = document.createElement('div');
+                path.className = 'project-item-path';
+                path.textContent = project.path;
+                path.title = project.path;
+                info.appendChild(path);
+            }
+
+            item.appendChild(icon);
+            item.appendChild(info);
+
+            if (project.id !== this.currentProjectId) {
+                item.addEventListener('click', () => this.switchProject(project.id));
+            }
+
+            const actions = document.createElement('div');
+            actions.className = 'project-item-actions';
+            if (project.id !== 'default') {
+                const delBtn = document.createElement('button');
+                delBtn.textContent = '×';
+                delBtn.title = '删除项目';
+                delBtn.addEventListener('click', (e) => {
+                    e.stopPropagation();
+                    this.deleteProject(project.id);
+                });
+                actions.appendChild(delBtn);
+            }
+            item.appendChild(actions);
+
+            this.projectListEl.appendChild(item);
+        });
+    }
+
+    formatTime(timestamp) {
+        const date = new Date(timestamp);
+        const now = new Date();
+        const diff = now - date;
+        if (diff < 60000) return '刚刚';
+        if (diff < 3600000) return Math.floor(diff / 60000) + ' 分钟前';
+        if (diff < 86400000) return Math.floor(diff / 3600000) + ' 小时前';
+        if (diff < 604800000) return Math.floor(diff / 86400000) + ' 天前';
+        return date.toLocaleDateString('zh-CN');
+    }
+
+    switchProject(projectId) {
+        this.saveCurrentProjectMessages();
+        this.currentProjectId = projectId;
+        this.saveCurrentProjectId(projectId);
+        this.updateProjectDisplay();
+        this.loadProjectMessages();
+        this.closeProjectModal();
+        this.showToast('已切换到项目', 'success');
+    }
+
+    openFolderModal() {
+        this.folderPathInput.value = '';
+        this.folderNameDisplay.textContent = '';
+        this.folderNameDisplay.classList.remove('visible');
+        this.folderModal.classList.add('active');
+    }
+
+    closeFolderModal() {
+        this.folderModal.classList.remove('active');
+    }
+
+    async browseFolder() {
+        if ('showDirectoryPicker' in window) {
+            try {
+                const handle = await window.showDirectoryPicker();
+                const path = handle.name;
+                this.folderPathInput.value = path;
+                this.folderNameDisplay.textContent = `📁 ${handle.name}`;
+                this.folderNameDisplay.classList.add('visible');
+            } catch (e) {
+                if (e.name !== 'AbortError') {
+                    this.showToast('选择文件夹失败: ' + e.message, 'error');
+                }
+            }
+        } else {
+            this.showToast('当前浏览器不支持文件夹选择，请手动输入路径', 'warning');
+            this.folderPathInput.removeAttribute('readonly');
+            this.folderPathInput.placeholder = '请输入文件夹路径...';
+            this.folderPathInput.focus();
+        }
+    }
+
+    async confirmFolder() {
+        const path = this.folderPathInput.value.trim();
+        if (!path) {
+            this.showToast('请选择或输入文件夹路径', 'warning');
+            return;
+        }
+
+        const folderName = path.split(/[\\/]/).filter(Boolean).pop() || path;
+        const id = 'folder_' + Date.now();
+        const project = {
+            id: id,
+            name: folderName,
+            path: path,
+            createdAt: Date.now(),
+            updatedAt: Date.now()
+        };
+
+        this.projects.unshift(project);
+        this.saveProjects();
+        this.saveCurrentProjectMessages();
+        this.currentProjectId = id;
+        this.saveCurrentProjectId(id);
+        this.updateProjectDisplay();
+        this.messageHistory[id] = [];
+        this.renderChatMessages();
+        this.currentMessageCount = 0;
+        this.updateMessageCountDisplay();
+        this.closeFolderModal();
+        this.closeProjectModal();
+        this.showToast('项目文件夹已选择: ' + folderName, 'success');
+    }
+
+    deleteProject(projectId) {
+        if (projectId === 'default') {
+            this.showToast('默认项目不能删除', 'warning');
+            return;
+        }
+        if (!confirm('确定要删除此项目吗？所有消息记录将被清除。')) return;
+        this.projects = this.projects.filter(p => p.id !== projectId);
+        this.saveProjects();
+        delete this.messageHistory[projectId];
+        try { localStorage.removeItem('claw_messages_' + projectId); } catch (e) {}
+        if (this.currentProjectId === projectId) {
+            this.currentProjectId = 'default';
+            this.saveCurrentProjectId('default');
+            this.updateProjectDisplay();
+            this.loadProjectMessages();
+        }
+        this.renderProjectList();
+        this.showToast('项目已删除', 'info');
+    }
+
+    saveCurrentProjectMessages() {
+        const messages = [];
+        this.chatMessages.querySelectorAll('.message').forEach(el => {
+            const role = el.classList.contains('user') ? 'user' : el.classList.contains('tool_use') ? 'tool_use' : 'assistant';
+            const content = el.querySelector('.message-content');
+            if (content) {
+                messages.push({ role: role, content: content.innerHTML });
+            }
+        });
+        this.messageHistory[this.currentProjectId] = messages;
+        try { localStorage.setItem('claw_messages_' + this.currentProjectId, JSON.stringify(messages)); } catch (e) {}
+        const project = this.projects.find(p => p.id === this.currentProjectId);
+        if (project) {
+            project.updatedAt = Date.now();
+            this.saveProjects();
+        }
+    }
+
+    loadProjectMessages() {
+        const saved = this.messageHistory[this.currentProjectId];
+        if (saved && saved.length > 0) {
+            this.renderSavedMessages(saved);
+        } else {
+            try {
+                const raw = localStorage.getItem('claw_messages_' + this.currentProjectId);
+                if (raw) {
+                    const messages = JSON.parse(raw);
+                    this.messageHistory[this.currentProjectId] = messages;
+                    this.renderSavedMessages(messages);
+                } else {
+                    this.renderChatMessages();
+                }
+            } catch (e) {
+                this.renderChatMessages();
+            }
+        }
+        this.currentMessageCount = this.chatMessages.querySelectorAll('.message').length;
+        this.updateMessageCountDisplay();
+    }
+
+    renderSavedMessages(messages) {
+        this.chatMessages.innerHTML = '';
+        messages.forEach(msg => {
+            const div = document.createElement('div');
+            div.className = `message ${msg.role}`;
+            const av = document.createElement('div');
+            av.className = 'message-avatar';
+            av.textContent = msg.role === 'user' ? '👤' : msg.role === 'tool_use' ? '🔧' : '🦞';
+            const ct = document.createElement('div');
+            ct.className = 'message-content';
+            ct.innerHTML = msg.content;
+            div.appendChild(av); div.appendChild(ct);
+            this.chatMessages.appendChild(div);
+        });
+        this.scrollToBottom();
+    }
+
+    renderChatMessages() {
+        this.chatMessages.innerHTML = '';
+        const welcome = document.createElement('div');
+        welcome.className = 'welcome-message';
+        welcome.innerHTML = `
+            <h2>欢迎使用 Claw Web</h2>
+            <p>AI 编程助手已就绪，请输入您的问题或任务。</p>
+            <div class="suggestions">
+                <button class="suggestion-btn" data-text="解释一下这个项目的结构">📁 解释项目结构</button>
+                <button class="suggestion-btn" data-text="帮我写一个 Rust 函数">🦀 编写 Rust 代码</button>
+                <button class="suggestion-btn" data-text="审查当前代码的安全问题">🔒 安全审查</button>
+            </div>
+        `;
+        this.chatMessages.appendChild(welcome);
+        document.querySelectorAll('.suggestion-btn').forEach(btn => {
+            btn.addEventListener('click', () => {
+                this.chatInput.value = btn.getAttribute('data-text');
+                this.chatInput.focus();
+                this.sendMessage();
+            });
+        });
+    }
+
+    // Onboarding
+    showOnboarding() {
+        this.onboardingModal.classList.add('active');
+        this.showOnboardingStep(1);
+    }
+
+    showOnboardingStep(step) {
+        document.querySelectorAll('.onboarding-step').forEach(s => {
+            s.style.display = s.getAttribute('data-step') === String(step) ? 'block' : 'none';
+        });
+    }
+
+    async browseOnboardingFolder() {
+        if ('showDirectoryPicker' in window) {
+            try {
+                const handle = await window.showDirectoryPicker();
+                this.onboardingFolderPathInput.value = handle.name;
+                this.onboardingFolderName.textContent = `📁 ${handle.name}`;
+                this.onboardingFolderName.classList.add('visible');
+            } catch (e) {
+                if (e.name !== 'AbortError') {
+                    this.showToast('选择文件夹失败: ' + e.message, 'error');
+                }
+            }
+        } else {
+            this.showToast('当前浏览器不支持文件夹选择，请手动输入路径', 'warning');
+            this.onboardingFolderPathInput.removeAttribute('readonly');
+            this.onboardingFolderPathInput.placeholder = '请输入文件夹路径...';
+            this.onboardingFolderPathInput.focus();
+        }
+    }
+
+    finishOnboarding() {
+        const path = this.onboardingFolderPathInput.value.trim();
+        if (!path) {
+            this.showToast('请选择或输入项目文件夹路径', 'warning');
+            return;
+        }
+
+        const folderName = path.split(/[\\/]/).filter(Boolean).pop() || path;
+        const id = 'folder_' + Date.now();
+        const project = {
+            id: id,
+            name: folderName,
+            path: path,
+            createdAt: Date.now(),
+            updatedAt: Date.now()
+        };
+
+        this.projects.unshift(project);
+        this.saveProjects();
+        this.currentProjectId = id;
+        this.saveCurrentProjectId(id);
+        this.messageHistory[id] = [];
+
+        this.completeOnboarding();
+        this.onboardingModal.classList.remove('active');
+
+        this.connect();
+        this.updateModelSelect();
+        this.updateTokenDisplay();
+        this.updateProjectDisplay();
+        this.renderChatMessages();
+        this.showToast('欢迎使用 Claw Web!', 'success');
     }
 }
 

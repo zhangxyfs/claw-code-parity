@@ -24,6 +24,7 @@ pub struct WebSession {
     pub response_queue: Arc<Mutex<VecDeque<WsResponse>>>,
     pub notify: Arc<Notify>,
     pub is_processing: bool,
+    pub should_stop: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -54,6 +55,7 @@ impl WebSession {
             response_queue: Arc::new(Mutex::new(VecDeque::new())),
             notify: Arc::new(Notify::new()),
             is_processing: false,
+            should_stop: false,
         }
     }
 

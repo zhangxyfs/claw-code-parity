@@ -22,6 +22,7 @@ pub enum WsRequest {
         provider: Option<ProviderConfig>,
         system_prompt: Option<String>,
     },
+    Stop,
     NewSession,
     GetStatus,
     SetModel {
@@ -82,6 +83,9 @@ pub fn handle_ws_message(sessions: &SessionStore, session_id: &str, request: WsR
     match request {
         WsRequest::ChatMessage { content, provider, system_prompt } => {
             handle_chat_message(sessions, session_id, &content, provider, system_prompt);
+        }
+        WsRequest::Stop => {
+            handle_stop(sessions, session_id);
         }
         WsRequest::NewSession => {
             handle_new_session(sessions, session_id);
@@ -412,6 +416,17 @@ async fn call_openai_compatible(
     let mut event_count = 0u32;
 
     while let Some(chunk_result) = stream.next().await {
+        // Check if stop was requested
+        {
+            let guard = sessions.lock();
+            if let Some(sess) = guard.get(session_id) {
+                if sess.should_stop {
+                    tracing::info!("[API] 请求被用户中止");
+                    return Ok(());
+                }
+            }
+        }
+
         let chunk = chunk_result.map_err(|e| format!("读取流失败: {}", e))?;
         buffer.push_str(&String::from_utf8_lossy(&chunk));
 
@@ -555,6 +570,17 @@ async fn call_google(
     let mut event_count = 0u32;
 
     while let Some(chunk_result) = stream.next().await {
+        // Check if stop was requested
+        {
+            let guard = sessions.lock();
+            if let Some(sess) = guard.get(session_id) {
+                if sess.should_stop {
+                    tracing::info!("[API] 请求被用户中止");
+                    return Ok(());
+                }
+            }
+        }
+
         let chunk = chunk_result.map_err(|e| format!("读取流失败: {}", e))?;
         buffer.push_str(&String::from_utf8_lossy(&chunk));
 
@@ -628,6 +654,17 @@ async fn stream_anthropic_events(
     let mut event_count = 0u32;
 
     loop {
+        // Check if stop was requested
+        {
+            let guard = sessions.lock();
+            if let Some(sess) = guard.get(session_id) {
+                if sess.should_stop {
+                    tracing::info!("[API] 请求被用户中止");
+                    return Ok(());
+                }
+            }
+        }
+
         match stream.next_event().await {
             Ok(Some(event)) => {
                 event_count += 1;
@@ -743,6 +780,14 @@ fn convert_messages(messages: &[ConversationMessage]) -> Vec<api::InputMessage> 
 
 fn handle_new_session(sessions: &SessionStore, _session_id: &str) {
     WebSession::push_response(sessions, "", WsResponse::Info { message: "新会话功能：请刷新页面创建新会话".to_string() });
+}
+
+fn handle_stop(sessions: &SessionStore, session_id: &str) {
+    let mut guard = sessions.lock();
+    if let Some(session) = guard.get_mut(session_id) {
+        session.should_stop = true;
+        WebSession::push_response(sessions, session_id, WsResponse::Info { message: "请求已中止".to_string() });
+    }
 }
 
 fn handle_get_status(sessions: &SessionStore, session_id: &str) {
