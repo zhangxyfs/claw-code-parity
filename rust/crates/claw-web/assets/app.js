@@ -349,11 +349,18 @@ class ClawWebClient {
         const userMessages = this.chatMessages.querySelectorAll('.message.user');
         if (userMessages.length > 0) {
             const lastUserMsg = userMessages[userMessages.length - 1];
-            const statusEl = lastUserMsg.querySelector('.msg-status');
-            if (statusEl) {
-                if (status === 'stopped') { statusEl.textContent = '已中止'; statusEl.className = 'msg-status status-stopped'; }
-                else if (status === 'error') { statusEl.textContent = '错误'; statusEl.className = 'msg-status status-error'; }
-                else { statusEl.textContent = '已完成'; statusEl.className = 'msg-status status-completed'; }
+            const left = lastUserMsg.querySelector('.message-footer-left');
+            if (left) {
+                const modelEl = left.querySelector('.msg-model');
+                if (modelEl) {
+                    const timeEl = left.querySelector('.msg-time');
+                    const timeText = timeEl ? timeEl.textContent : '';
+                    if (status === 'stopped') {
+                        left.innerHTML = '<span class="msg-model">' + modelEl.textContent + ' (已中止)</span><span class="msg-dot">·</span><span class="msg-time">' + timeText + '</span>';
+                    } else if (status === 'error') {
+                        left.innerHTML = '<span class="msg-model">' + modelEl.textContent + ' (错误)</span><span class="msg-dot">·</span><span class="msg-time">' + timeText + '</span>';
+                    }
+                }
             }
         }
     }
@@ -441,23 +448,30 @@ class ClawWebClient {
         var footer = document.createElement('div');
         footer.className = 'message-footer';
         
-        var meta = document.createElement('div');
-        meta.className = 'message-meta';
+        var left = document.createElement('div');
+        left.className = 'message-footer-left';
         if (role === 'user' && model && time) {
-            meta.innerHTML = '<span class="msg-model">' + model + '</span><span class="msg-time">' + time + '</span><span class="msg-status status-pending">处理中...</span>';
+            left.innerHTML = '<span class="msg-model">' + model + '</span><span class="msg-dot">·</span><span class="msg-time">' + time + '</span>';
         } else {
-            meta.innerHTML = '<span class="msg-time">' + new Date().toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' }) + '</span>';
+            left.innerHTML = '<span class="msg-time">' + new Date().toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' }) + '</span>';
         }
-        footer.appendChild(meta);
+        footer.appendChild(left);
         
         var actions = document.createElement('div');
         actions.className = 'message-actions';
-        actions.innerHTML = '<button class="btn-resend" title="重发此消息"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21.5 2v6h-6M2.5 22v-6h6M2 11.5a10 10 0 0 1 18.8-4.3M22 12.5a10 10 0 0 1-18.8 4.3"/></svg></button><button class="btn-reset-node" title="重置到此节点"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/></svg></button>';
+        actions.innerHTML = '<button class="btn-reply" title="回复"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg></button><button class="btn-copy" title="复制"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="9" y="9" width="13" height="13" rx="2" ry="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg></button>';
         footer.appendChild(actions);
         
         var self = this;
-        actions.querySelector('.btn-resend').addEventListener('click', function() { self.resendMessage(div, content); });
-        actions.querySelector('.btn-reset-node').addEventListener('click', function() { self.resetToNode(div); });
+        actions.querySelector('.btn-copy').addEventListener('click', function() {
+            navigator.clipboard.writeText(content).then(function() {
+                self.showToast('已复制', 'success');
+            });
+        });
+        actions.querySelector('.btn-reply').addEventListener('click', function() {
+            self.chatInput.value = content;
+            self.chatInput.focus();
+        });
         
         div.appendChild(footer);
         this.chatMessages.appendChild(div);
