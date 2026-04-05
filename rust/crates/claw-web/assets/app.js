@@ -430,24 +430,18 @@ class ClawWebClient {
     }
 
     addMessage(role, content, model, time) {
-        const div = document.createElement('div');
+        var div = document.createElement('div');
         div.className = 'message ' + role;
         
-        const av = document.createElement('div');
-        av.className = 'message-avatar';
-        av.textContent = role === 'user' ? '👤' : role === 'tool_use' ? '🔧' : '🦞';
-        
-        const contentDiv = document.createElement('div');
+        var contentDiv = document.createElement('div');
         contentDiv.className = 'message-content';
         contentDiv.innerHTML = this.formatMessage(content);
-        
-        div.appendChild(av);
         div.appendChild(contentDiv);
         
-        const footer = document.createElement('div');
+        var footer = document.createElement('div');
         footer.className = 'message-footer';
         
-        const meta = document.createElement('div');
+        var meta = document.createElement('div');
         meta.className = 'message-meta';
         if (role === 'user' && model && time) {
             meta.innerHTML = '<span class="msg-model">' + model + '</span><span class="msg-time">' + time + '</span><span class="msg-status status-pending">处理中...</span>';
@@ -456,12 +450,12 @@ class ClawWebClient {
         }
         footer.appendChild(meta);
         
-        const actions = document.createElement('div');
+        var actions = document.createElement('div');
         actions.className = 'message-actions';
-        actions.innerHTML = '<button class="btn-resend" title="重发此消息"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21.5 2v6h-6M2.5 22v-6h6M2 11.5a10 10 0 0 1 18.8-4.3M22 12.5a10 10 0 0 1-18.8 4.3"/></svg>重发</button><button class="btn-reset-node" title="重置到此节点"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/></svg>重置</button>';
+        actions.innerHTML = '<button class="btn-resend" title="重发此消息"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21.5 2v6h-6M2.5 22v-6h6M2 11.5a10 10 0 0 1 18.8-4.3M22 12.5a10 10 0 0 1-18.8 4.3"/></svg></button><button class="btn-reset-node" title="重置到此节点"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/></svg></button>';
         footer.appendChild(actions);
         
-        const self = this;
+        var self = this;
         actions.querySelector('.btn-resend').addEventListener('click', function() { self.resendMessage(div, content); });
         actions.querySelector('.btn-reset-node').addEventListener('click', function() { self.resetToNode(div); });
         
@@ -808,10 +802,8 @@ class ClawWebClient {
         this.chatMessages.innerHTML = '';
         messages.forEach(function(msg) {
             const div = document.createElement('div'); div.className = 'message ' + msg.role;
-            const av = document.createElement('div'); av.className = 'message-avatar';
-            av.textContent = msg.role === 'user' ? '👤' : msg.role === 'tool_use' ? '🔧' : '🦞';
             const ct = document.createElement('div'); ct.className = 'message-content'; ct.innerHTML = msg.content;
-            div.appendChild(av); div.appendChild(ct);
+            div.appendChild(ct);
             this.chatMessages.appendChild(div);
         }.bind(this));
         this.scrollToBottom();
