@@ -129,13 +129,34 @@ body {
 .message-footer {
     display: flex;
     align-items: center;
-    justify-content: space-between;
-    gap: 12px;
+    gap: 8px;
     padding: 4px 4px 0;
     font-size: 0.72rem;
     color: var(--text-muted);
+    width: fit-content;
+    max-width: 100%;
 }
-.message.user .message-footer { color: var(--text-secondary); }
+.message.user .message-footer {
+    justify-content: flex-end;
+    color: var(--text-secondary);
+}
+.message.assistant .message-footer {
+    justify-content: flex-start;
+}
+.message.user .message-footer {
+    justify-content: flex-end;
+    color: var(--text-secondary);
+}
+.message.assistant .message-footer {
+    justify-content: flex-start;
+}
+.message.user .message-footer {
+    justify-content: flex-end;
+    color: var(--text-secondary);
+}
+.message.assistant .message-footer {
+    justify-content: flex-start;
+}
 
 .message-footer-left {
     display: flex;
@@ -151,8 +172,8 @@ body {
     display: flex;
     align-items: center;
     justify-content: center;
-    width: 22px;
-    height: 22px;
+    width: 20px;
+    height: 20px;
     background: transparent;
     border: none;
     border-radius: 4px;
@@ -162,12 +183,177 @@ body {
     opacity: 0;
 }
 .message:hover .message-actions button {
-    opacity: 0.6;
+    opacity: 0.5;
 }
 .message-actions button:hover {
     opacity: 1;
     background: var(--bg-tertiary);
     color: var(--text-primary);
+}
+
+.btn-reset {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    padding: 3px 8px;
+    background: var(--bg-tertiary);
+    border: 1px solid var(--border-color);
+    border-radius: 6px;
+    color: var(--text-secondary);
+    font-size: 0.7rem;
+    cursor: pointer;
+    transition: all 0.2s;
+    opacity: 0;
+    white-space: nowrap;
+}
+.message.user:hover .btn-reset {
+    opacity: 1;
+}
+.btn-reset:hover {
+    opacity: 1;
+    background: var(--bg-input);
+    color: var(--text-primary);
+    border-color: var(--accent-primary);
+}
+
+.btn-reply {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    padding: 3px 8px;
+    background: var(--bg-tertiary);
+    border: 1px solid var(--border-color);
+    border-radius: 6px;
+    color: var(--text-secondary);
+    font-size: 0.7rem;
+    cursor: pointer;
+    transition: all 0.2s;
+    opacity: 0;
+    white-space: nowrap;
+}
+.message.assistant:hover .btn-reply {
+    opacity: 1;
+}
+.btn-reply:hover {
+    opacity: 1;
+    background: var(--bg-input);
+    color: var(--text-primary);
+    border-color: var(--accent-primary);
+}
+
+.btn-reset {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    padding: 3px 8px;
+    background: var(--bg-tertiary);
+    border: 1px solid var(--border-color);
+    border-radius: 6px;
+    color: var(--text-secondary);
+    font-size: 0.7rem;
+    cursor: pointer;
+    transition: all 0.2s;
+    opacity: 0;
+    white-space: nowrap;
+}
+.message.user:hover .btn-reset {
+    opacity: 1;
+}
+.btn-reset:hover {
+    opacity: 1;
+    background: var(--bg-input);
+    color: var(--text-primary);
+    border-color: var(--accent-primary);
+}
+
+.btn-reset {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    padding: 3px 8px;
+    background: var(--bg-tertiary);
+    border: 1px solid var(--border-color);
+    border-radius: 6px;
+    color: var(--text-secondary);
+    font-size: 0.7rem;
+    cursor: pointer;
+    transition: all 0.2s;
+    opacity: 0;
+    white-space: nowrap;
+}
+.message.user:hover .btn-reset {
+    opacity: 1;
+}
+.btn-reset:hover {
+    opacity: 1;
+    background: var(--bg-input);
+    color: var(--text-primary);
+    border-color: var(--accent-primary);
+}
+.message.user .message-footer {
+    justify-content: flex-end;
+    color: var(--text-secondary);
+}
+.message.assistant .message-footer {
+    justify-content: flex-start;
+}
+
+.message-footer-left {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+}
+.msg-model { font-weight: 500; }
+.msg-dot { opacity: 0.4; }
+.msg-time { opacity: 0.6; }
+
+.message-actions { display: flex; gap: 2px; }
+.message-actions button {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    width: 20px;
+    height: 20px;
+    background: transparent;
+    border: none;
+    border-radius: 4px;
+    color: inherit;
+    cursor: pointer;
+    transition: all 0.2s;
+    opacity: 0;
+}
+.message:hover .message-actions button {
+    opacity: 0.5;
+}
+.message-actions button:hover {
+    opacity: 1;
+    background: var(--bg-tertiary);
+    color: var(--text-primary);
+}
+
+.btn-reset {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    padding: 3px 8px;
+    background: var(--bg-tertiary);
+    border: 1px solid var(--border-color);
+    border-radius: 6px;
+    color: var(--text-secondary);
+    font-size: 0.7rem;
+    cursor: pointer;
+    transition: all 0.2s;
+    opacity: 0;
+    white-space: nowrap;
+}
+.message.user:hover .btn-reset {
+    opacity: 1;
+}
+.btn-reset:hover {
+    opacity: 1;
+    background: var(--bg-input);
+    color: var(--text-primary);
+    border-color: var(--accent-primary);
 }
 .message.user .message-footer { color: var(--text-secondary); }
 

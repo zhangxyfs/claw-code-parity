@@ -459,19 +459,39 @@ class ClawWebClient {
         
         var actions = document.createElement('div');
         actions.className = 'message-actions';
-        actions.innerHTML = '<button class="btn-reply" title="回复"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg></button><button class="btn-copy" title="复制"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="9" y="9" width="13" height="13" rx="2" ry="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg></button>';
+        if (role === 'user') {
+            actions.innerHTML = '<button class="btn-reset" title="重置到此节点"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/></svg>重置到此</button>';
+        } else {
+            actions.innerHTML = '<button class="btn-reply" title="回复"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>回复</button><button class="btn-copy" title="复制"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="9" y="9" width="13" height="13" rx="2" ry="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg></button>';
+        }
         footer.appendChild(actions);
         
         var self = this;
-        actions.querySelector('.btn-copy').addEventListener('click', function() {
-            navigator.clipboard.writeText(content).then(function() {
-                self.showToast('已复制', 'success');
+        if (role === 'user') {
+            actions.querySelector('.btn-reset').addEventListener('click', function() { self.resetToNode(div); });
+        } else {
+            actions.querySelector('.btn-copy').addEventListener('click', function() {
+                navigator.clipboard.writeText(content).then(function() { self.showToast('已复制', 'success'); });
             });
-        });
-        actions.querySelector('.btn-reply').addEventListener('click', function() {
-            self.chatInput.value = content;
-            self.chatInput.focus();
-        });
+            actions.querySelector('.btn-reply').addEventListener('click', function() {
+                self.chatInput.value = content;
+                self.chatInput.focus();
+            });
+        }
+        footer.appendChild(actions);
+        
+        var self = this;
+        if (role === 'user') {
+            actions.querySelector('.btn-reset').addEventListener('click', function() { self.resetToNode(div); });
+        } else {
+            actions.querySelector('.btn-copy').addEventListener('click', function() {
+                navigator.clipboard.writeText(content).then(function() { self.showToast('已复制', 'success'); });
+            });
+            actions.querySelector('.btn-reply').addEventListener('click', function() {
+                self.chatInput.value = content;
+                self.chatInput.focus();
+            });
+        }
         
         div.appendChild(footer);
         this.chatMessages.appendChild(div);
