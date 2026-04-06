@@ -1,9 +1,45 @@
 use runtime::{ContentBlock, ConversationMessage, MessageRole, PermissionMode, Session};
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use tools::mvp_tool_specs;
 
 use crate::server::SessionStore;
 use crate::session::WebSession;
+
+fn build_tool_summary_text(counts: &HashMap<String, usize>) -> String {
+    let mut parts = Vec::new();
+    if let Some(&c) = counts.get("read_file") {
+        parts.push(format!("{} 次读取", c));
+    }
+    if let Some(&c) = counts.get("glob_search") {
+        parts.push(format!("{} 次搜索", c));
+    }
+    if let Some(&c) = counts.get("grep_search") {
+        parts.push(format!("{} 次搜索", c));
+    }
+    if let Some(&c) = counts.get("bash") {
+        parts.push(format!("{} 次命令", c));
+    }
+    if let Some(&c) = counts.get("write_file") {
+        parts.push(format!("{} 次写入", c));
+    }
+    if let Some(&c) = counts.get("edit_file") {
+        parts.push(format!("{} 次编辑", c));
+    }
+    for (name, count) in counts {
+        if !matches!(
+            name.as_str(),
+            "read_file" | "glob_search" | "grep_search" | "bash" | "write_file" | "edit_file"
+        ) {
+            parts.push(format!("{} 次 {}", count, name));
+        }
+    }
+    if parts.is_empty() {
+        "已探索".to_string()
+    } else {
+        format!("已探索 {}", parts.join("，"))
+    }
+}
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct ProviderConfig {
@@ -75,6 +111,10 @@ pub enum WsResponse {
         name: String,
         output: String,
         is_error: bool,
+    },
+    ToolSummary {
+        text: String,
+        details: Vec<serde_json::Value>,
     },
     Error {
         error: String,
@@ -480,78 +520,62 @@ async fn execute_conversation_loop(
 
         tracing::info!("[工具] 执行 {} 个工具调用", completed_tools.len());
 
+        let mut tool_details: Vec<serde_json::Value> = Vec::new();
+        let mut tool_counts: std::collections::HashMap<String, usize> =
+            std::collections::HashMap::new();
+
         for (tool_id, tool_name, tool_input) in &completed_tools {
             let input_value = serde_json::from_str::<serde_json::Value>(tool_input)
                 .unwrap_or_else(|_| serde_json::json!({}));
 
             tracing::info!("[工具] 执行: {} 输入: {}", tool_name, tool_input);
 
-            WebSession::push_response(
-                sessions,
-                session_id,
-                WsResponse::ToolCall {
-                    name: tool_name.clone(),
-                    input: input_value.clone(),
-                },
-            );
-
             let result = tools::execute_tool(tool_name, &input_value);
 
-            match result {
+            let (is_error, output) = match result {
                 Ok(output) => {
                     tracing::info!("[工具] {} 成功，输出长度: {}", tool_name, output.len());
-                    WebSession::push_response(
-                        sessions,
-                        session_id,
-                        WsResponse::ToolResult {
-                            name: tool_name.clone(),
-                            output: output.clone(),
-                            is_error: false,
-                        },
-                    );
-
-                    let mut guard = sessions.lock();
-                    if let Some(session) = guard.get_mut(session_id) {
-                        let _ = session.session.push_message(ConversationMessage {
-                            role: MessageRole::Tool,
-                            blocks: vec![runtime::ContentBlock::ToolResult {
-                                tool_use_id: tool_id.clone(),
-                                tool_name: tool_name.clone(),
-                                output: output.clone(),
-                                is_error: false,
-                            }],
-                            usage: None,
-                        });
-                    }
+                    (false, output.clone())
                 }
                 Err(e) => {
                     tracing::error!("[工具] {} 失败: {}", tool_name, e);
-                    WebSession::push_response(
-                        sessions,
-                        session_id,
-                        WsResponse::ToolResult {
-                            name: tool_name.clone(),
-                            output: format!("错误: {}", e),
-                            is_error: true,
-                        },
-                    );
-
-                    let mut guard = sessions.lock();
-                    if let Some(session) = guard.get_mut(session_id) {
-                        let _ = session.session.push_message(ConversationMessage {
-                            role: MessageRole::Tool,
-                            blocks: vec![runtime::ContentBlock::ToolResult {
-                                tool_use_id: tool_id.clone(),
-                                tool_name: tool_name.clone(),
-                                output: format!("错误: {}", e),
-                                is_error: true,
-                            }],
-                            usage: None,
-                        });
-                    }
+                    (true, format!("错误: {}", e))
                 }
+            };
+
+            *tool_counts.entry(tool_name.clone()).or_insert(0) += 1;
+
+            tool_details.push(serde_json::json!({
+                "name": tool_name,
+                "input": input_value,
+                "output": output,
+                "is_error": is_error,
+            }));
+
+            let mut guard = sessions.lock();
+            if let Some(session) = guard.get_mut(session_id) {
+                let _ = session.session.push_message(ConversationMessage {
+                    role: MessageRole::Tool,
+                    blocks: vec![runtime::ContentBlock::ToolResult {
+                        tool_use_id: tool_id.clone(),
+                        tool_name: tool_name.clone(),
+                        output: output.clone(),
+                        is_error,
+                    }],
+                    usage: None,
+                });
             }
         }
+
+        let summary_text = build_tool_summary_text(&tool_counts);
+        WebSession::push_response(
+            sessions,
+            session_id,
+            WsResponse::ToolSummary {
+                text: summary_text,
+                details: tool_details,
+            },
+        );
 
         WebSession::push_chat_history(sessions, session_id);
 
@@ -803,78 +827,62 @@ async fn call_openai_compatible(
             tool_calls.len()
         );
 
+        let mut tool_details: Vec<serde_json::Value> = Vec::new();
+        let mut tool_counts: std::collections::HashMap<String, usize> =
+            std::collections::HashMap::new();
+
         for (tool_id, tool_name, tool_input) in &tool_calls {
             let input_value = serde_json::from_str::<serde_json::Value>(tool_input)
                 .unwrap_or_else(|_| serde_json::json!({}));
 
             tracing::info!("[工具] 执行: {} 输入: {}", tool_name, tool_input);
 
-            WebSession::push_response(
-                sessions,
-                session_id,
-                WsResponse::ToolCall {
-                    name: tool_name.clone(),
-                    input: input_value.clone(),
-                },
-            );
-
             let result = tools::execute_tool(tool_name, &input_value);
 
-            match result {
+            let (is_error, output) = match result {
                 Ok(output) => {
                     tracing::info!("[工具] {} 成功，输出长度: {}", tool_name, output.len());
-                    WebSession::push_response(
-                        sessions,
-                        session_id,
-                        WsResponse::ToolResult {
-                            name: tool_name.clone(),
-                            output: output.clone(),
-                            is_error: false,
-                        },
-                    );
-
-                    let mut guard = sessions.lock();
-                    if let Some(session) = guard.get_mut(session_id) {
-                        let _ = session.session.push_message(ConversationMessage {
-                            role: MessageRole::Tool,
-                            blocks: vec![runtime::ContentBlock::ToolResult {
-                                tool_use_id: tool_id.clone(),
-                                tool_name: tool_name.clone(),
-                                output: output.clone(),
-                                is_error: false,
-                            }],
-                            usage: None,
-                        });
-                    }
+                    (false, output.clone())
                 }
                 Err(e) => {
                     tracing::error!("[工具] {} 失败: {}", tool_name, e);
-                    WebSession::push_response(
-                        sessions,
-                        session_id,
-                        WsResponse::ToolResult {
-                            name: tool_name.clone(),
-                            output: format!("错误: {}", e),
-                            is_error: true,
-                        },
-                    );
-
-                    let mut guard = sessions.lock();
-                    if let Some(session) = guard.get_mut(session_id) {
-                        let _ = session.session.push_message(ConversationMessage {
-                            role: MessageRole::Tool,
-                            blocks: vec![runtime::ContentBlock::ToolResult {
-                                tool_use_id: tool_id.clone(),
-                                tool_name: tool_name.clone(),
-                                output: format!("错误: {}", e),
-                                is_error: true,
-                            }],
-                            usage: None,
-                        });
-                    }
+                    (true, format!("错误: {}", e))
                 }
+            };
+
+            *tool_counts.entry(tool_name.clone()).or_insert(0) += 1;
+
+            tool_details.push(serde_json::json!({
+                "name": tool_name,
+                "input": input_value,
+                "output": output,
+                "is_error": is_error,
+            }));
+
+            let mut guard = sessions.lock();
+            if let Some(session) = guard.get_mut(session_id) {
+                let _ = session.session.push_message(ConversationMessage {
+                    role: MessageRole::Tool,
+                    blocks: vec![runtime::ContentBlock::ToolResult {
+                        tool_use_id: tool_id.clone(),
+                        tool_name: tool_name.clone(),
+                        output: output.clone(),
+                        is_error,
+                    }],
+                    usage: None,
+                });
             }
         }
+
+        let summary_text = build_tool_summary_text(&tool_counts);
+        WebSession::push_response(
+            sessions,
+            session_id,
+            WsResponse::ToolSummary {
+                text: summary_text,
+                details: tool_details,
+            },
+        );
 
         WebSession::push_chat_history(sessions, session_id);
     }
@@ -1191,78 +1199,62 @@ async fn call_google(
             function_calls.len()
         );
 
+        let mut tool_details: Vec<serde_json::Value> = Vec::new();
+        let mut tool_counts: std::collections::HashMap<String, usize> =
+            std::collections::HashMap::new();
+
         for (tool_id, tool_name, tool_input) in &function_calls {
             let input_value = serde_json::from_str::<serde_json::Value>(tool_input)
                 .unwrap_or_else(|_| serde_json::json!({}));
 
             tracing::info!("[工具] 执行: {} 输入: {}", tool_name, tool_input);
 
-            WebSession::push_response(
-                sessions,
-                session_id,
-                WsResponse::ToolCall {
-                    name: tool_name.clone(),
-                    input: input_value.clone(),
-                },
-            );
-
             let result = tools::execute_tool(tool_name, &input_value);
 
-            match result {
+            let (is_error, output) = match result {
                 Ok(output) => {
                     tracing::info!("[工具] {} 成功，输出长度: {}", tool_name, output.len());
-                    WebSession::push_response(
-                        sessions,
-                        session_id,
-                        WsResponse::ToolResult {
-                            name: tool_name.clone(),
-                            output: output.clone(),
-                            is_error: false,
-                        },
-                    );
-
-                    let mut guard = sessions.lock();
-                    if let Some(session) = guard.get_mut(session_id) {
-                        let _ = session.session.push_message(ConversationMessage {
-                            role: MessageRole::Tool,
-                            blocks: vec![runtime::ContentBlock::ToolResult {
-                                tool_use_id: tool_id.clone(),
-                                tool_name: tool_name.clone(),
-                                output: output.clone(),
-                                is_error: false,
-                            }],
-                            usage: None,
-                        });
-                    }
+                    (false, output.clone())
                 }
                 Err(e) => {
                     tracing::error!("[工具] {} 失败: {}", tool_name, e);
-                    WebSession::push_response(
-                        sessions,
-                        session_id,
-                        WsResponse::ToolResult {
-                            name: tool_name.clone(),
-                            output: format!("错误: {}", e),
-                            is_error: true,
-                        },
-                    );
-
-                    let mut guard = sessions.lock();
-                    if let Some(session) = guard.get_mut(session_id) {
-                        let _ = session.session.push_message(ConversationMessage {
-                            role: MessageRole::Tool,
-                            blocks: vec![runtime::ContentBlock::ToolResult {
-                                tool_use_id: tool_id.clone(),
-                                tool_name: tool_name.clone(),
-                                output: format!("错误: {}", e),
-                                is_error: true,
-                            }],
-                            usage: None,
-                        });
-                    }
+                    (true, format!("错误: {}", e))
                 }
+            };
+
+            *tool_counts.entry(tool_name.clone()).or_insert(0) += 1;
+
+            tool_details.push(serde_json::json!({
+                "name": tool_name,
+                "input": input_value,
+                "output": output,
+                "is_error": is_error,
+            }));
+
+            let mut guard = sessions.lock();
+            if let Some(session) = guard.get_mut(session_id) {
+                let _ = session.session.push_message(ConversationMessage {
+                    role: MessageRole::Tool,
+                    blocks: vec![runtime::ContentBlock::ToolResult {
+                        tool_use_id: tool_id.clone(),
+                        tool_name: tool_name.clone(),
+                        output: output.clone(),
+                        is_error,
+                    }],
+                    usage: None,
+                });
             }
         }
+
+        let summary_text = build_tool_summary_text(&tool_counts);
+        WebSession::push_response(
+            sessions,
+            session_id,
+            WsResponse::ToolSummary {
+                text: summary_text,
+                details: tool_details,
+            },
+        );
 
         WebSession::push_chat_history(sessions, session_id);
     }

@@ -14,6 +14,35 @@ use crate::sandbox::{
 };
 use crate::ConfigLoader;
 
+/// Maximum output bytes before truncation (16 KiB, matching upstream).
+const MAX_OUTPUT_BYTES: usize = 16_384;
+
+fn truncate_output(s: &str) -> String {
+    if s.len() <= MAX_OUTPUT_BYTES {
+        return s.to_string();
+    }
+    let mut end = MAX_OUTPUT_BYTES;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    let mut truncated = s[..end].to_string();
+    truncated.push_str("\n\n[output truncated — exceeded 16384 bytes]");
+    truncated
+}
+
+#[cfg(windows)]
+fn decode_output(bytes: &[u8]) -> String {
+    if let Ok(s) = String::from_utf8(bytes.to_vec()) {
+        return truncate_output(&s);
+    }
+    truncate_output(&String::from_utf8_lossy(bytes))
+}
+
+#[cfg(not(windows))]
+fn decode_output(bytes: &[u8]) -> String {
+    truncate_output(&String::from_utf8_lossy(bytes))
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct BashCommandInput {
     pub command: String,
@@ -185,8 +214,8 @@ fn build_output(
     sandbox_status: &SandboxStatus,
     interrupted: bool,
 ) -> io::Result<BashCommandOutput> {
-    let stdout = truncate_output(&String::from_utf8_lossy(&stdout));
-    let stderr = truncate_output(&String::from_utf8_lossy(&stderr));
+    let stdout = decode_output(&stdout);
+    let stderr = decode_output(&stderr);
     let no_output_expected = Some(stdout.trim().is_empty() && stderr.trim().is_empty());
     let return_code_interpretation = status.code().and_then(|code| {
         if code == 0 {
@@ -315,7 +344,10 @@ fn prepare_command(
 
     let mut prepared = if cfg!(windows) {
         let mut cmd = Command::new("cmd");
-        cmd.arg("/C").arg(command).current_dir(cwd);
+        cmd.arg("/C")
+            .arg("chcp 65001 >nul & ")
+            .arg(command)
+            .current_dir(cwd);
         cmd
     } else {
         let mut cmd = Command::new("sh");
@@ -349,7 +381,10 @@ fn prepare_tokio_command(
 
     let mut prepared = if cfg!(windows) {
         let mut cmd = TokioCommand::new("cmd");
-        cmd.arg("/C").arg(command).current_dir(cwd);
+        cmd.arg("/C")
+            .arg("chcp 65001 >nul & ")
+            .arg(command)
+            .current_dir(cwd);
         cmd
     } else {
         let mut cmd = TokioCommand::new("sh");
@@ -410,24 +445,6 @@ mod tests {
 
         assert!(!output.sandbox_status.expect("sandbox status").enabled);
     }
-}
-
-/// Maximum output bytes before truncation (16 KiB, matching upstream).
-const MAX_OUTPUT_BYTES: usize = 16_384;
-
-/// Truncate output to `MAX_OUTPUT_BYTES`, appending a marker when trimmed.
-fn truncate_output(s: &str) -> String {
-    if s.len() <= MAX_OUTPUT_BYTES {
-        return s.to_string();
-    }
-    // Find the last valid UTF-8 boundary at or before MAX_OUTPUT_BYTES
-    let mut end = MAX_OUTPUT_BYTES;
-    while end > 0 && !s.is_char_boundary(end) {
-        end -= 1;
-    }
-    let mut truncated = s[..end].to_string();
-    truncated.push_str("\n\n[output truncated — exceeded 16384 bytes]");
-    truncated
 }
 
 #[cfg(test)]
