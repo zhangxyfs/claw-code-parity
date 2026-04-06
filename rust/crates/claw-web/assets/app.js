@@ -50,6 +50,7 @@ function ClawWebClient() {
     this.projects = this.loadProjects();
     this.currentProjectId = this.loadCurrentProjectId();
     this.messageHistory = {};
+    this.currentStreamingText = '';
 
     this.initElements();
     this.applyTheme(this.currentTheme);
@@ -219,9 +220,11 @@ ClawWebClient.prototype.initEventListeners = function() {
         this.clearSessionBtn.addEventListener('click', function() {
             if (confirm('确定要清空当前会话吗？')) {
                 self.resetTokens();
-                self.saveProjectMessages([]);
                 self.currentMessageCount = 0;
                 self.updateMessageCountDisplay();
+                self.messageHistory[self.currentProjectId] = [];
+                try { localStorage.removeItem('claw_messages_' + self.currentProjectId); } catch (e) {}
+                self.renderChatMessages();
                 self.send({ type: 'clear_session' });
             }
         });
@@ -371,8 +374,9 @@ ClawWebClient.prototype.finalizeAssistantMessage = function() {
     var last = this.chatMessages.querySelector('.message.assistant:last-of-type');
     if (!last) return;
     var ct = last.querySelector('.message-content');
-    var plainText = ct.textContent || ct.innerText;
-    ct.innerHTML = this.formatMessage(plainText, false);
+    var text = this.currentStreamingText || ct.textContent || ct.innerText;
+    ct.innerHTML = this.formatMessage(text, false);
+    this.currentStreamingText = '';
 };
 
 ClawWebClient.prototype.handleMessage = function(data) {
@@ -405,6 +409,16 @@ ClawWebClient.prototype.handleMessage = function(data) {
                 this.showToast('完成 - 消耗 ' + total.toLocaleString() + ' tokens', 'info');
             }
             this.saveCurrentProjectMessages();
+            break;
+        case 'chat_history':
+            this.renderFullChatHistory(data.messages);
+            break;
+        case 'tool_call':
+            this.removeTypingIndicator();
+            this.addToolCallMessage(data.name, data.input);
+            break;
+        case 'tool_result':
+            this.addToolResultMessage(data.name, data.output, data.is_error);
             break;
         case 'stream_error':
             this.isProcessing = false;
@@ -502,9 +516,14 @@ ClawWebClient.prototype.resetToNode = function(messageEl) {
 
 ClawWebClient.prototype.appendToAssistantMessage = function(content) {
     var last = this.chatMessages.querySelector('.message.assistant:last-of-type');
-    if (!last) { this.addMessage('assistant', '', this.currentModel, ''); last = this.chatMessages.querySelector('.message.assistant:last-of-type'); }
+    if (!last) {
+        this.currentStreamingText = '';
+        this.addMessage('assistant', '', this.currentModel, '');
+        last = this.chatMessages.querySelector('.message.assistant:last-of-type');
+    }
+    this.currentStreamingText += content;
     var ct = last.querySelector('.message-content');
-    ct.innerHTML = this.formatMessage(ct.textContent + content, true);
+    ct.innerHTML = this.formatMessage(this.currentStreamingText, true);
     this.scrollToBottom();
 };
 
@@ -550,7 +569,6 @@ ClawWebClient.prototype.formatMessage = function(text, isStreaming) {
         } catch (e) {}
     }
     var f = text.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
-    f = f.replace(/```(\w*)\n([\s\S]*?)```/g, function(_, l, c) { return '<pre><code class="language-' + l + '">' + c.trim() + '</code></pre>'; });
     f = f.replace(/`([^`]+)`/g, '<code>$1</code>');
     f = f.replace(/\*\*(.+?)\*\*/g, '<strong>$1</strong>');
     f = f.replace(/\*(.+?)\*/g, '<em>$1</em>');
@@ -864,6 +882,175 @@ ClawWebClient.prototype.renderChatMessages = function() {
     document.querySelectorAll('.suggestion-btn').forEach(function(btn) {
         btn.addEventListener('click', function() { self.chatInput.value = btn.getAttribute('data-text'); self.chatInput.focus(); self.sendMessage(); });
     });
+};
+
+ClawWebClient.prototype.renderFullChatHistory = function(messages) {
+    this.chatMessages.innerHTML = '';
+    var self = this;
+    messages.forEach(function(msg) {
+        if (msg.role === 'user') {
+            var textBlocks = msg.blocks.filter(function(b) { return b.type === 'text'; });
+            textBlocks.forEach(function(block) {
+                self.addMessage('user', block.text, self.currentModel, '');
+            });
+        } else if (msg.role === 'assistant') {
+            self.renderAssistantMessage(msg);
+        } else if (msg.role === 'tool') {
+            self.renderToolResultMessage(msg);
+        }
+    });
+    this.currentMessageCount = this.chatMessages.querySelectorAll('.message').length;
+    this.updateMessageCountDisplay();
+    this.scrollToBottom();
+};
+
+ClawWebClient.prototype.renderAssistantMessage = function(msg) {
+    var self = this;
+    var textContent = '';
+    msg.blocks.forEach(function(block) {
+        if (block.type === 'text') {
+            textContent += block.text;
+        }
+    });
+
+    var div = document.createElement('div');
+    div.className = 'message assistant';
+
+    var contentDiv = document.createElement('div');
+    contentDiv.className = 'message-content';
+    contentDiv.innerHTML = this.formatMessage(textContent);
+    div.appendChild(contentDiv);
+
+    var toolBlocks = msg.blocks.filter(function(b) { return b.type === 'tool_use'; });
+    toolBlocks.forEach(function(tb) {
+        var toolDiv = document.createElement('div');
+        toolDiv.className = 'tool-call-block';
+        var header = document.createElement('div');
+        header.className = 'tool-call-header';
+        header.innerHTML = '<span class="tool-call-icon">🔧</span><span class="tool-call-name">' + this.escapeHtml(tb.name) + '</span><span class="tool-call-id">' + this.escapeHtml(tb.id) + '</span>';
+        toolDiv.appendChild(header);
+        if (tb.input && typeof tb.input === 'object') {
+            var pre = document.createElement('pre');
+            pre.className = 'tool-call-input';
+            pre.textContent = JSON.stringify(tb.input, null, 2);
+            toolDiv.appendChild(pre);
+        }
+        contentDiv.parentNode.insertBefore(toolDiv, contentDiv.nextSibling);
+    }.bind(this));
+
+    var footer = document.createElement('div');
+    footer.className = 'message-footer';
+    var actions = document.createElement('div');
+    actions.className = 'message-actions';
+    actions.innerHTML = '<button class="btn-reset" title="重置到此节点"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="1 4 1 10 7 10"/><path d="M3.51 15a9 9 0 1 0 2.13-9.36L1 10"/></svg></button><button class="btn-copy" title="复制"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="9" y="9" width="13" height="13" rx="2" ry="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg></button>';
+    var info = document.createElement('div');
+    info.className = 'message-footer-info';
+    info.innerHTML = '<span class="msg-time">' + new Date().toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' }) + '</span>';
+    footer.appendChild(actions);
+    footer.appendChild(info);
+    div.appendChild(footer);
+
+    var contentText = textContent;
+    actions.querySelector('.btn-copy').addEventListener('click', function() {
+        navigator.clipboard.writeText(contentText).then(function() { self.showToast('已复制', 'success'); });
+    });
+    actions.querySelector('.btn-reset').addEventListener('click', function() { self.resetToNode(div); });
+
+    this.chatMessages.appendChild(div);
+};
+
+ClawWebClient.prototype.renderToolResultMessage = function(msg) {
+    var self = this;
+    msg.blocks.forEach(function(block) {
+        if (block.type === 'tool_result') {
+            var div = document.createElement('div');
+            div.className = 'message tool_result';
+
+            var contentDiv = document.createElement('div');
+            contentDiv.className = 'message-content';
+
+            var header = document.createElement('div');
+            header.className = 'tool-result-header';
+            header.innerHTML = '<span class="tool-result-icon">' + (block.is_error ? '❌' : '✅') + '</span><span class="tool-result-name">' + this.escapeHtml(block.tool_name || '') + '</span>';
+            contentDiv.appendChild(header);
+
+            var outputPre = document.createElement('pre');
+            outputPre.className = 'tool-result-output';
+            outputPre.textContent = block.output || '';
+            contentDiv.appendChild(outputPre);
+
+            div.appendChild(contentDiv);
+            this.chatMessages.appendChild(div);
+        }
+    }.bind(this));
+};
+
+ClawWebClient.prototype.escapeHtml = function(text) {
+    var div = document.createElement('div');
+    div.textContent = text;
+    return div.innerHTML;
+};
+
+ClawWebClient.prototype.addToolCallMessage = function(name, input) {
+    var div = document.createElement('div');
+    div.className = 'message tool_call';
+
+    var contentDiv = document.createElement('div');
+    contentDiv.className = 'message-content';
+
+    var header = document.createElement('div');
+    header.className = 'tool-call-header';
+    header.innerHTML = '<span class="tool-call-icon">🔧</span><span class="tool-call-name">' + this.escapeHtml(name) + '</span>';
+    contentDiv.appendChild(header);
+
+    if (input && typeof input === 'object') {
+        var pre = document.createElement('pre');
+        pre.className = 'tool-call-input';
+        pre.textContent = JSON.stringify(input, null, 2);
+        contentDiv.appendChild(pre);
+    }
+
+    var footer = document.createElement('div');
+    footer.className = 'message-footer';
+    var info = document.createElement('div');
+    info.className = 'message-footer-info';
+    info.innerHTML = '<span class="msg-time">' + new Date().toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' }) + '</span><span class="msg-dot">·</span><span class="msg-status">执行中...</span>';
+    footer.appendChild(info);
+
+    div.appendChild(contentDiv);
+    div.appendChild(footer);
+    this.chatMessages.appendChild(div);
+    this.scrollToBottom();
+};
+
+ClawWebClient.prototype.addToolResultMessage = function(name, output, isError) {
+    var div = document.createElement('div');
+    div.className = 'message tool_result';
+
+    var contentDiv = document.createElement('div');
+    contentDiv.className = 'message-content';
+
+    var header = document.createElement('div');
+    header.className = 'tool-result-header';
+    header.innerHTML = '<span class="tool-result-icon">' + (isError ? '❌' : '✅') + '</span><span class="tool-result-name">' + this.escapeHtml(name) + '</span>';
+    contentDiv.appendChild(header);
+
+    var outputPre = document.createElement('pre');
+    outputPre.className = 'tool-result-output';
+    outputPre.textContent = output || '';
+    contentDiv.appendChild(outputPre);
+
+    var footer = document.createElement('div');
+    footer.className = 'message-footer';
+    var info = document.createElement('div');
+    info.className = 'message-footer-info';
+    info.innerHTML = '<span class="msg-time">' + new Date().toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' }) + '</span><span class="msg-dot">·</span><span class="msg-status">' + (isError ? '失败' : '成功') + '</span>';
+    footer.appendChild(info);
+
+    div.appendChild(contentDiv);
+    div.appendChild(footer);
+    this.chatMessages.appendChild(div);
+    this.scrollToBottom();
 };
 
 document.addEventListener('DOMContentLoaded', function() { window.clawClient = new ClawWebClient(); });

@@ -95,8 +95,124 @@ pub fn execute_bash(input: BashCommandInput) -> io::Result<BashCommandOutput> {
         });
     }
 
-    let runtime = Builder::new_current_thread().enable_all().build()?;
-    runtime.block_on(execute_bash_async(input, sandbox_status, cwd))
+    if tokio::runtime::Handle::try_current().is_ok() {
+        execute_bash_sync(input, sandbox_status, cwd)
+    } else {
+        let runtime = Builder::new_current_thread().enable_all().build()?;
+        runtime.block_on(execute_bash_async(input, sandbox_status, cwd))
+    }
+}
+
+fn execute_bash_sync(
+    input: BashCommandInput,
+    sandbox_status: SandboxStatus,
+    cwd: std::path::PathBuf,
+) -> io::Result<BashCommandOutput> {
+    let mut command = prepare_command(&input.command, &cwd, &sandbox_status, true);
+
+    if let Some(timeout_ms) = input.timeout {
+        let mut child = command
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        let start = std::time::Instant::now();
+        loop {
+            match child.try_wait()? {
+                Some(status) => {
+                    let stdout = child
+                        .stdout
+                        .take()
+                        .map(|mut s| {
+                            let mut buf = Vec::new();
+                            let _ = std::io::Read::read_to_end(&mut s, &mut buf);
+                            buf
+                        })
+                        .unwrap_or_default();
+                    let stderr = child
+                        .stderr
+                        .take()
+                        .map(|mut s| {
+                            let mut buf = Vec::new();
+                            let _ = std::io::Read::read_to_end(&mut s, &mut buf);
+                            buf
+                        })
+                        .unwrap_or_default();
+                    return build_output(stdout, stderr, status, &input, &sandbox_status, false);
+                }
+                None => {
+                    if start.elapsed() > Duration::from_millis(timeout_ms) {
+                        let _ = child.kill();
+                        return Ok(BashCommandOutput {
+                            stdout: String::new(),
+                            stderr: format!("Command exceeded timeout of {timeout_ms} ms"),
+                            raw_output_path: None,
+                            interrupted: true,
+                            is_image: None,
+                            background_task_id: None,
+                            backgrounded_by_user: None,
+                            assistant_auto_backgrounded: None,
+                            dangerously_disable_sandbox: input.dangerously_disable_sandbox,
+                            return_code_interpretation: Some(String::from("timeout")),
+                            no_output_expected: Some(true),
+                            structured_content: None,
+                            persisted_output_path: None,
+                            persisted_output_size: None,
+                            sandbox_status: Some(sandbox_status),
+                        });
+                    }
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+            }
+        }
+    } else {
+        let output = command.output()?;
+        return build_output(
+            output.stdout,
+            output.stderr,
+            output.status,
+            &input,
+            &sandbox_status,
+            false,
+        );
+    }
+}
+
+fn build_output(
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+    status: std::process::ExitStatus,
+    input: &BashCommandInput,
+    sandbox_status: &SandboxStatus,
+    interrupted: bool,
+) -> io::Result<BashCommandOutput> {
+    let stdout = truncate_output(&String::from_utf8_lossy(&stdout));
+    let stderr = truncate_output(&String::from_utf8_lossy(&stderr));
+    let no_output_expected = Some(stdout.trim().is_empty() && stderr.trim().is_empty());
+    let return_code_interpretation = status.code().and_then(|code| {
+        if code == 0 {
+            None
+        } else {
+            Some(format!("exit_code:{code}"))
+        }
+    });
+
+    Ok(BashCommandOutput {
+        stdout,
+        stderr,
+        raw_output_path: None,
+        interrupted,
+        is_image: None,
+        background_task_id: None,
+        backgrounded_by_user: None,
+        assistant_auto_backgrounded: None,
+        dangerously_disable_sandbox: input.dangerously_disable_sandbox,
+        return_code_interpretation,
+        no_output_expected,
+        structured_content: None,
+        persisted_output_path: None,
+        persisted_output_size: None,
+        sandbox_status: Some(sandbox_status.clone()),
+    })
 }
 
 async fn execute_bash_async(
@@ -197,8 +313,15 @@ fn prepare_command(
         return prepared;
     }
 
-    let mut prepared = Command::new("sh");
-    prepared.arg("-lc").arg(command).current_dir(cwd);
+    let mut prepared = if cfg!(windows) {
+        let mut cmd = Command::new("cmd");
+        cmd.arg("/C").arg(command).current_dir(cwd);
+        cmd
+    } else {
+        let mut cmd = Command::new("sh");
+        cmd.arg("-lc").arg(command).current_dir(cwd);
+        cmd
+    };
     if sandbox_status.filesystem_active {
         prepared.env("HOME", cwd.join(".sandbox-home"));
         prepared.env("TMPDIR", cwd.join(".sandbox-tmp"));
@@ -224,8 +347,15 @@ fn prepare_tokio_command(
         return prepared;
     }
 
-    let mut prepared = TokioCommand::new("sh");
-    prepared.arg("-lc").arg(command).current_dir(cwd);
+    let mut prepared = if cfg!(windows) {
+        let mut cmd = TokioCommand::new("cmd");
+        cmd.arg("/C").arg(command).current_dir(cwd);
+        cmd
+    } else {
+        let mut cmd = TokioCommand::new("sh");
+        cmd.arg("-lc").arg(command).current_dir(cwd);
+        cmd
+    };
     if sandbox_status.filesystem_active {
         prepared.env("HOME", cwd.join(".sandbox-home"));
         prepared.env("TMPDIR", cwd.join(".sandbox-tmp"));

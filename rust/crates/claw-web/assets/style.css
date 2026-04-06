@@ -84,9 +84,9 @@ body {
 .message.assistant .message-content { background: var(--assistant-bubble); border-bottom-left-radius: 4px; }
 .message.tool_use .message-content { background: var(--tool-bubble); border-bottom-left-radius: 4px; font-family: monospace; font-size: 0.85rem; }
 
-.message-content code { background: rgba(0, 0, 0, 0.3); padding: 2px 6px; border-radius: 4px; font-family: 'Consolas', 'Monaco', monospace; }
-.message-content pre { background: rgba(0, 0, 0, 0.4); padding: 12px; border-radius: 8px; overflow-x: auto; margin: 8px 0; }
-.message-content pre code { background: none; padding: 0; }
+.message-content code { background: var(--bg-tertiary); color: var(--text-primary); border: 1px solid var(--border-color); padding: 2px 6px; border-radius: 4px; font-family: 'Consolas', 'Monaco', monospace; }
+.message-content pre { background: var(--bg-tertiary); border: 1px solid var(--border-color); padding: 12px; border-radius: 8px; overflow-x: auto; margin: 8px 0; }
+.message-content pre code { background: none; padding: 0; color: var(--text-primary); }
 .message-content p { margin: 0 0 8px; }
 .message-content p:last-child { margin-bottom: 0; }
 .message-content ul, .message-content ol { margin: 0 0 8px; padding-left: 20px; }
@@ -103,8 +103,8 @@ body {
 .message-content h3 { font-size: 1.05em; }
 .message-content img { max-width: 100%; border-radius: 8px; }
 
-.message-content pre code.hljs { background: transparent; padding: 0; border-radius: 0; font-size: 0.85rem; line-height: 1.5; }
-.message-content code:not(pre code) { background: rgba(0, 0, 0, 0.3); padding: 2px 6px; border-radius: 4px; font-family: 'Consolas', 'Monaco', monospace; font-size: 0.85em; }
+.message-content pre code.hljs { background: transparent; padding: 0; border-radius: 0; font-size: 0.85rem; line-height: 1.5; color: var(--text-primary); }
+.message-content code:not(pre code) { background: var(--bg-tertiary); color: var(--text-primary); border: 1px solid var(--border-color); padding: 2px 6px; border-radius: 4px; font-family: 'Consolas', 'Monaco', monospace; font-size: 0.85em; }
 
 .message-footer { display: flex; align-items: center; gap: 8px; padding: 6px 4px 2px; font-size: 0.75rem; line-height: 1.4; width: 100%; }
 .message.user .message-footer { justify-content: flex-end; color: rgba(255, 255, 255, 0.5); }
@@ -259,3 +259,81 @@ body {
 .toast.toast-error { background: #ef4444; }
 @keyframes toastIn { from { opacity: 0; transform: translateX(100%); } to { opacity: 1; transform: translateX(0); } }
 @keyframes toastOut { from { opacity: 1; transform: translateX(0); } to { opacity: 0; transform: translateX(100%); } }
+
+/* Tool call/result blocks */
+.tool-call-block {
+    margin: 8px 0 4px;
+    background: var(--bg-tertiary);
+    border: 1px solid var(--border-color);
+    border-radius: 8px;
+    overflow: hidden;
+}
+.tool-call-header {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 8px 12px;
+    background: var(--bg-secondary);
+    font-size: 0.8rem;
+    color: var(--text-secondary);
+}
+.tool-call-icon { font-size: 1rem; }
+.tool-call-name { font-weight: 600; color: var(--text-primary); }
+.tool-call-id { font-family: monospace; opacity: 0.6; margin-left: auto; }
+.tool-call-input {
+    margin: 0;
+    padding: 10px 12px;
+    background: var(--bg-primary);
+    color: var(--text-secondary);
+    font-size: 0.8rem;
+    line-height: 1.4;
+    overflow-x: auto;
+    max-height: 200px;
+}
+
+.message.tool_result {
+    align-self: flex-start;
+    max-width: 85%;
+}
+.message.tool_result .message-content {
+    background: var(--bg-tertiary);
+    border: 1px solid var(--border-color);
+    border-radius: 8px;
+    padding: 0;
+    overflow: hidden;
+}
+.tool-result-header {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 8px 12px;
+    background: var(--bg-secondary);
+    font-size: 0.8rem;
+    color: var(--text-secondary);
+}
+.tool-result-icon { font-size: 1rem; }
+.tool-result-name { font-weight: 600; color: var(--text-primary); }
+.tool-result-output {
+    margin: 0;
+    padding: 10px 12px;
+    background: var(--bg-primary);
+    color: var(--text-secondary);
+    font-size: 0.8rem;
+    line-height: 1.4;
+    overflow-x: auto;
+    max-height: 300px;
+    white-space: pre-wrap;
+    word-break: break-word;
+}
+
+.message.tool_call {
+    align-self: flex-start;
+    max-width: 85%;
+}
+.message.tool_call .message-content {
+    background: var(--bg-tertiary);
+    border: 1px solid var(--border-color);
+    border-radius: 8px;
+    padding: 0;
+    overflow: hidden;
+}

@@ -56,8 +56,6 @@ fn open_browser(url: &str) {
 }
 
 async fn shutdown_signal() {
-    tokio::signal::ctrl_c()
-        .await
-        .expect("监听关闭信号失败");
+    tokio::signal::ctrl_c().await.expect("监听关闭信号失败");
     info!("收到关闭信号，正在停止服务器...");
 }

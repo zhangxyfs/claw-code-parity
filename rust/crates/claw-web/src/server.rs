@@ -43,6 +43,7 @@ pub fn create_app() -> Router {
         .route("/index.html", get(serve_index))
         .route("/style.css", get(serve_css))
         .route("/app.js", get(serve_js))
+        .route("/favicon.ico", get(serve_favicon))
         .with_state(state)
 }
 
@@ -88,14 +89,18 @@ async fn serve_js() -> impl IntoResponse {
     }
 }
 
+async fn serve_favicon() -> impl IntoResponse {
+    Response::builder()
+        .status(StatusCode::NO_CONTENT)
+        .body(Body::empty())
+        .unwrap()
+}
+
 async fn health_check() -> impl IntoResponse {
     "OK"
 }
 
-async fn ws_handler(
-    ws: WebSocketUpgrade,
-    State(state): State<AppState>,
-) -> impl IntoResponse {
+async fn ws_handler(ws: WebSocketUpgrade, State(state): State<AppState>) -> impl IntoResponse {
     ws.on_upgrade(|socket| handle_ws_connection(socket, state))
 }
 
@@ -104,10 +109,7 @@ async fn handle_ws_connection(socket: WebSocket, state: AppState) {
     let session_id = Uuid::new_v4().to_string();
 
     let session = WebSession::new(&session_id);
-    state
-        .sessions
-        .lock()
-        .insert(session_id.clone(), session);
+    state.sessions.lock().insert(session_id.clone(), session);
 
     tracing::info!("WebSocket 连接已建立，会话 ID: {}", session_id);
 
