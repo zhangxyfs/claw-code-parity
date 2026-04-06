@@ -971,13 +971,23 @@ ClawWebClient.prototype.renderToolResultMessage = function(msg) {
 
             var header = document.createElement('div');
             header.className = 'tool-result-header';
-            header.innerHTML = '<span class="tool-result-icon">' + (block.is_error ? '❌' : '✅') + '</span><span class="tool-result-name">' + this.escapeHtml(block.tool_name || '') + '</span>';
+            header.innerHTML = '<span class="tool-result-icon">' + (block.is_error ? '❌' : '✅') + '</span><span class="tool-result-name">' + this.escapeHtml(block.tool_name || '') + '</span><span class="tool-result-toggle">▼</span>';
+            header.style.cursor = 'pointer';
             contentDiv.appendChild(header);
 
             var outputPre = document.createElement('pre');
-            outputPre.className = 'tool-result-output';
+            outputPre.className = 'tool-result-output collapsed';
             outputPre.textContent = block.output || '';
             contentDiv.appendChild(outputPre);
+
+            header.addEventListener('click', function() {
+                var pre = contentDiv.querySelector('.tool-result-output');
+                if (pre) {
+                    pre.classList.toggle('collapsed');
+                    var toggle = header.querySelector('.tool-result-toggle');
+                    if (toggle) toggle.textContent = pre.classList.contains('collapsed') ? '▼' : '▲';
+                }
+            });
 
             div.appendChild(contentDiv);
             this.chatMessages.appendChild(div);
@@ -1000,21 +1010,73 @@ ClawWebClient.prototype.addToolCallMessage = function(name, input) {
 
     var header = document.createElement('div');
     header.className = 'tool-call-header';
-    header.innerHTML = '<span class="tool-call-icon">🔧</span><span class="tool-call-name">' + this.escapeHtml(name) + '</span>';
+    header.innerHTML = '<span class="tool-call-icon">🔧</span><span class="tool-call-name">' + this.escapeHtml(name) + '</span><span class="tool-call-toggle">▼</span>';
+    header.style.cursor = 'pointer';
     contentDiv.appendChild(header);
 
     if (input && typeof input === 'object') {
         var pre = document.createElement('pre');
-        pre.className = 'tool-call-input';
+        pre.className = 'tool-call-input collapsed';
         pre.textContent = JSON.stringify(input, null, 2);
         contentDiv.appendChild(pre);
     }
+
+    var self = this;
+    header.addEventListener('click', function() {
+        var pre = contentDiv.querySelector('.tool-call-input');
+        if (pre) {
+            pre.classList.toggle('collapsed');
+            var toggle = header.querySelector('.tool-call-toggle');
+            if (toggle) toggle.textContent = pre.classList.contains('collapsed') ? '▼' : '▲';
+        }
+    });
 
     var footer = document.createElement('div');
     footer.className = 'message-footer';
     var info = document.createElement('div');
     info.className = 'message-footer-info';
     info.innerHTML = '<span class="msg-time">' + new Date().toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' }) + '</span><span class="msg-dot">·</span><span class="msg-status">执行中...</span>';
+    footer.appendChild(info);
+
+    div.appendChild(contentDiv);
+    div.appendChild(footer);
+    this.chatMessages.appendChild(div);
+    this.scrollToBottom();
+};
+
+ClawWebClient.prototype.addToolResultMessage = function(name, output, isError) {
+    var div = document.createElement('div');
+    div.className = 'message tool_result';
+
+    var contentDiv = document.createElement('div');
+    contentDiv.className = 'message-content';
+
+    var header = document.createElement('div');
+    header.className = 'tool-result-header';
+    header.innerHTML = '<span class="tool-result-icon">' + (isError ? '❌' : '✅') + '</span><span class="tool-result-name">' + this.escapeHtml(name) + '</span><span class="tool-result-toggle">▼</span>';
+    header.style.cursor = 'pointer';
+    contentDiv.appendChild(header);
+
+    var outputPre = document.createElement('pre');
+    outputPre.className = 'tool-result-output collapsed';
+    outputPre.textContent = output || '';
+    contentDiv.appendChild(outputPre);
+
+    var self = this;
+    header.addEventListener('click', function() {
+        var pre = contentDiv.querySelector('.tool-result-output');
+        if (pre) {
+            pre.classList.toggle('collapsed');
+            var toggle = header.querySelector('.tool-result-toggle');
+            if (toggle) toggle.textContent = pre.classList.contains('collapsed') ? '▼' : '▲';
+        }
+    });
+
+    var footer = document.createElement('div');
+    footer.className = 'message-footer';
+    var info = document.createElement('div');
+    info.className = 'message-footer-info';
+    info.innerHTML = '<span class="msg-time">' + new Date().toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' }) + '</span><span class="msg-dot">·</span><span class="msg-status">' + (isError ? '失败' : '成功') + '</span>';
     footer.appendChild(info);
 
     div.appendChild(contentDiv);

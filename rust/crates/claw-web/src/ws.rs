@@ -486,6 +486,15 @@ async fn execute_conversation_loop(
 
             tracing::info!("[工具] 执行: {} 输入: {}", tool_name, tool_input);
 
+            WebSession::push_response(
+                sessions,
+                session_id,
+                WsResponse::ToolCall {
+                    name: tool_name.clone(),
+                    input: input_value.clone(),
+                },
+            );
+
             let result = tools::execute_tool(tool_name, &input_value);
 
             match result {
@@ -799,6 +808,15 @@ async fn call_openai_compatible(
                 .unwrap_or_else(|_| serde_json::json!({}));
 
             tracing::info!("[工具] 执行: {} 输入: {}", tool_name, tool_input);
+
+            WebSession::push_response(
+                sessions,
+                session_id,
+                WsResponse::ToolCall {
+                    name: tool_name.clone(),
+                    input: input_value.clone(),
+                },
+            );
 
             let result = tools::execute_tool(tool_name, &input_value);
 
@@ -1178,6 +1196,15 @@ async fn call_google(
                 .unwrap_or_else(|_| serde_json::json!({}));
 
             tracing::info!("[工具] 执行: {} 输入: {}", tool_name, tool_input);
+
+            WebSession::push_response(
+                sessions,
+                session_id,
+                WsResponse::ToolCall {
+                    name: tool_name.clone(),
+                    input: input_value.clone(),
+                },
+            );
 
             let result = tools::execute_tool(tool_name, &input_value);
 

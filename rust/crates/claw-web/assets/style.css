@@ -279,7 +279,8 @@ body {
 }
 .tool-call-icon { font-size: 1rem; }
 .tool-call-name { font-weight: 600; color: var(--text-primary); }
-.tool-call-id { font-family: monospace; opacity: 0.6; margin-left: auto; }
+.tool-call-toggle { margin-left: auto; font-size: 0.7rem; opacity: 0.5; transition: transform 0.2s ease; }
+.tool-call-id { font-family: monospace; opacity: 0.6; }
 .tool-call-input {
     margin: 0;
     padding: 10px 12px;
@@ -289,6 +290,13 @@ body {
     line-height: 1.4;
     overflow-x: auto;
     max-height: 200px;
+    transition: max-height 0.2s ease, padding 0.2s ease;
+}
+.tool-call-input.collapsed {
+    max-height: 0;
+    padding-top: 0;
+    padding-bottom: 0;
+    overflow: hidden;
 }
 
 .message.tool_result {
@@ -313,6 +321,7 @@ body {
 }
 .tool-result-icon { font-size: 1rem; }
 .tool-result-name { font-weight: 600; color: var(--text-primary); }
+.tool-result-toggle { margin-left: auto; font-size: 0.7rem; opacity: 0.5; transition: transform 0.2s ease; }
 .tool-result-output {
     margin: 0;
     padding: 10px 12px;
@@ -324,6 +333,13 @@ body {
     max-height: 300px;
     white-space: pre-wrap;
     word-break: break-word;
+    transition: max-height 0.2s ease, padding 0.2s ease;
+}
+.tool-result-output.collapsed {
+    max-height: 0;
+    padding-top: 0;
+    padding-bottom: 0;
+    overflow: hidden;
 }
 
 .message.tool_call {
